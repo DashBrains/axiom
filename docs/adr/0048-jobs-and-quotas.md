@@ -18,7 +18,9 @@ ends every process in it.
 | Charges for copied pages and pages from a pager | Copy-on-write and file-backed paging, Service boundary stage | This work |
 | Warning before memory runs out, swap | Memory pressure and swap, Linux and Server stage | The paging work |
 
-The job tree, policies and quota enforcement are planned. The fixed
+The kernel now stores a bounded job tree (depth 1 to 8) alongside `JobLimits`
+and `JobInfo` records, while tight limits return `Unsupported` until quota and
+CPU enforcement land. The fixed
 limits of the present kernel stay until quota enforcement is in place.
 [ADR 0044](0044-kernel-abi-version-and-entry-library.md) defines `Handle`, "no effect",
 records, and error ranges. [ADR 0045](0045-memory-objects-and-user-copy.md) defines the
@@ -211,6 +213,7 @@ its parent lacks. The root has all of them.
 | 1 | To create a process for foreign execution, see ADR 0050 |
 | 2 | Nothing. Certain operations on objects that this job pays for are recorded, see [ADR 0053](0053-event-log-and-audit.md). |
 | 3 | To use the last places of the audit queue. Only for jobs whose processes do recovery alone. How the kernel tells recovery apart is open until the audit work, see ADR 0053. |
+| 4 | To read the wall clock, see ADR 0061. |
 
 For the bits 0, 1, and 3 the bit of the **calling** process counts. A loader has bit 0, so the programs it starts
 do not need it for their own code. A language runtime that generates code needs a job

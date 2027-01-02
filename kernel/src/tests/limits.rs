@@ -1341,15 +1341,17 @@ fn no_record(c: &mut Checks) {
         refusals += 1;
         heap.crumbs.pop().expect("a block");
     }
-    // One crumb covers the standing-thread list, its binding and the growth of
-    // the thread object. The control and its reply slots are records of their own,
-    // and so is the control of the address space.
+    // The process and thread records include their prepaid reaper work.
+    // The control and reply slots and the address-space control are separate.
+    // Spare room in the table hole can absorb some crumbs, and the allocator
+    // can need extra space for alignment and the free-list entries.
     let control_crumbs = (PROCESS_BYTES - size_of::<Process>()).div_ceil(CRUMB);
     let space_crumbs = (objects::address_space::ROOT_BYTES - FRAME_BYTES).div_ceil(CRUMB);
-    let extra = fault_crumbs + 1 + control_crumbs + space_crumbs;
+    let process_crumbs = (size_of::<Process>() + 2 * size_of::<usize>()).div_ceil(CRUMB);
+    let needed = fault_crumbs + 1 + control_crumbs + space_crumbs + thread_crumbs + process_crumbs;
     c.check("a process needs room for its records too, and no refusal leaves anything")
         .equals(
-            ((7 + extra..20 + extra).contains(&refusals), refusals),
+            ((needed - 4..needed + 9).contains(&refusals), refusals),
             (true, refusals),
         );
 }

@@ -320,6 +320,15 @@ impl Proxy {
         Self::from_context(context, abi::version::CURRENT, &[]).0
     }
 
+    #[cfg(feature = "test-jobs-root")]
+    pub(super) fn in_job(
+        job: crate::objects::jobs::JobId,
+        grants: &[(Handle, Rights)],
+    ) -> (Self, alloc::vec::Vec<Handle>) {
+        let context = UserContext::in_job(job).expect("proxy in job");
+        Self::from_context(context, abi::version::CURRENT, grants)
+    }
+
     fn from_context(
         mut context: UserContext,
         version: Version,
@@ -330,8 +339,11 @@ impl Proxy {
             .map(|&(source, rights)| context.delegate(source, rights).expect("delegate"))
             .collect();
         let root = context.root().expect("proxy address space");
+        let job = process::object_id(context.handle())
+            .and_then(|id| crate::objects::with_objects(|arena, _| arena.process_job(id)))
+            .expect("proxy job");
 
-        let pages = Pages::new(DATA_PAGES + 2).expect("proxy pages");
+        let pages = Pages::new_in(job, DATA_PAGES + 2).expect("proxy pages");
         context.map(MAILBOX, pages).expect("map proxy pages");
 
         context.set_version(version).expect("set the version");
@@ -457,6 +469,7 @@ impl Proxy {
     #[cfg(any(
         feature = "test-fs-negative",
         feature = "test-ipc",
+        feature = "test-jobs-root",
         feature = "test-netd",
         feature = "test-services",
         feature = "test-tcp",

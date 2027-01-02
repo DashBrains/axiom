@@ -33,7 +33,7 @@ use message_queue::Queue;
 use object_arena::ObjectId;
 use wait_set::Watchers;
 
-use crate::objects::jobs::{Charged, IpcCharge, IpcPayer, IpcUsage};
+use crate::objects::jobs::{Charged, IpcCharge, IpcPayer, IpcUsage, JobId};
 use crate::objects::{
     self, HandleRef, OBJECT_LIMIT, Object, ObjectArena, conditions::changed, drop_reference,
     undo_insert,
@@ -130,8 +130,8 @@ impl Payload {
         Self::allocate_charged(length, (charge, crate::memory::heap::Growth::Allowed))
     }
 
-    pub(crate) fn allocate_local(length: usize) -> Result<Self, AxiomError> {
-        let [charge] = IpcCharge::reserve([(IpcPayer, Self::usage(length)?)])?;
+    pub(crate) fn allocate_local(payer: IpcPayer, length: usize) -> Result<Self, AxiomError> {
+        let [charge] = IpcCharge::reserve([(payer, Self::usage(length)?)])?;
         let value = Self::buffer_with(length, &charge, crate::memory::heap::try_allocate_bytes)?;
         Ok(Self(Charged { value, charge }))
     }
@@ -298,6 +298,10 @@ impl LockedEnd<'_> {
         );
     }
 
+    pub(crate) fn payer(&self) -> &IpcPayer {
+        &self.control.payer
+    }
+
     pub(crate) fn here(&self) -> &pair::End {
         self.pair.end(self.side)
     }
@@ -351,6 +355,12 @@ impl LockedEnd<'_> {
 }
 
 impl BoundEnd<'_> {
+    pub(crate) fn payer(&self) -> &IpcPayer {
+        // SAFETY: the live table binding retains the shared pair for this borrow,
+        // and `payer` is immutable after creation.
+        unsafe { &self.pair.as_ref().payer }
+    }
+
     pub(crate) fn lock(&self) -> LockedEnd<'_> {
         // SAFETY: the live table binding retains the shared pair for this borrow.
         let pair = unsafe { self.pair.as_ref() };
@@ -397,12 +407,12 @@ enum Messages {
 impl Messages {
     fn pair(
         arena: &mut ObjectArena,
-        limits: Option<Limits>,
-        rights: [Rights; 2],
+        job: JobId,
+        (limits, rights): (Option<Limits>, [Rights; 2]),
     ) -> Result<[Self; 2], AxiomError> {
         let Some(limits) = limits else {
-            let first = QueueRecord::legacy(arena)?;
-            return match QueueRecord::legacy(arena) {
+            let first = QueueRecord::legacy(arena, job)?;
+            return match QueueRecord::legacy(arena, job) {
                 Ok(second) => Ok([Self::Legacy(first), Self::Legacy(second)]),
                 Err(error) => {
                     first.free_in(arena);
@@ -411,9 +421,9 @@ impl Messages {
             };
         };
 
-        let control = Pair::allocate(arena, rights)?;
+        let control = Pair::allocate(arena, job, rights)?;
         for side in [Side::First, Side::Second] {
-            let queue = match NativeQueue::allocate(arena) {
+            let queue = match NativeQueue::allocate(arena, job) {
                 Ok(queue) => queue,
                 Err(error) => {
                     Pair::release(control, arena);
@@ -1142,8 +1152,9 @@ fn open_with_rights(
         return Err(AxiomError::OutOfMemory);
     }
     handles.check_room(2)?;
+    let job = handles.job();
     let [first_queue, second_queue] = arena.ensure_slots(2, |arena| {
-        let [first, second] = Messages::pair(arena, limits, rights)?;
+        let [first, second] = Messages::pair(arena, job, (limits, rights))?;
         if let Err(error) = handles.ensure(arena, 2) {
             first.discard(arena);
             second.discard(arena);
@@ -1151,7 +1162,7 @@ fn open_with_rights(
         }
         Ok([first, second])
     })?;
-    let [first_slot, second_slot] = arena.reserve_pair();
+    let [first_slot, second_slot] = arena.reserve_pair(job);
     let first = arena.fill_reserved(
         first_slot,
         Object::Channel(Endpoint::new(ObjectId::from_raw(0), first_queue)),

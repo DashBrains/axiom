@@ -26,6 +26,30 @@ use crate::objects::jobs::{
 use crate::objects::{Object, close_kernel_handle, drop_reference, with_objects};
 use crate::process::{self, usermode::UserContext};
 
+pub(crate) static LOCAL_CALL_STARTS: AtomicUsize = AtomicUsize::new(0);
+
+static WATCH_SETTLEMENT: AtomicU32 = AtomicU32::new(0);
+static SAW_PAYLOAD_STEP: AtomicBool = AtomicBool::new(false);
+static SETTLED_MEMORY: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn reaper_payload_step(id: ObjectId, pending: Option<crate::objects::jobs::JobId>) {
+    if WATCH_SETTLEMENT.load(Ordering::Relaxed) == id.to_raw() {
+        assert!(
+            pending.is_some(),
+            "payload refund must keep the queue in the work item"
+        );
+        SAW_PAYLOAD_STEP.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn reaper_settled(arena: &crate::objects::ObjectArena, id: ObjectId) {
+    if WATCH_SETTLEMENT.load(Ordering::Relaxed) == id.to_raw() {
+        let payer = arena.process_job(id).expect("settled process");
+        let info = arena.job_info(payer).expect("settled process job");
+        SETTLED_MEMORY.store(info.memory, Ordering::Relaxed);
+    }
+}
+
 static WATCH_ROOT: AtomicU64 = AtomicU64::new(0);
 static WATCH_QUEUES: AtomicBool = AtomicBool::new(false);
 static MAX_QUEUE_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -51,7 +75,7 @@ pub(crate) fn before_wait_set_free(
 
 pub(crate) fn before_queue_release(queue: &DetachedQueue) {
     if WATCH_QUEUES.load(Ordering::Relaxed) {
-        let (detached_queue_bytes, _, _) = queue.chain_backing();
+        let detached_queue_bytes = queue.chain_backing_bytes();
         assert_recount(PrivateBacking::default());
         MAX_QUEUE_BYTES.fetch_max(detached_queue_bytes, Ordering::Relaxed);
         if detached_queue_bytes == WATCH_NATIVE_CHAIN.load(Ordering::Relaxed) {
@@ -197,6 +221,8 @@ pub(super) fn run() {
     let after_roots = root_and_range_cross_old_limit(&mut checks, baseline);
     let after_slabs = scheduler_slab_growth_and_refusal(&mut checks, after_roots);
     member_chunk_charges(&mut checks, after_slabs);
+    job_tree(&mut checks, after_slabs);
+    job_processes(&mut checks, after_slabs);
     checks.finish();
 }
 
@@ -288,7 +314,7 @@ fn charge_outlives_backing(checks: &mut Checks) {
     }
 
     let seen = AtomicUsize::new(0);
-    let [charge] = IpcCharge::reserve([(IpcPayer, IpcUsage::payload(64))]).expect("a charge");
+    let [charge] = IpcCharge::reserve([(IpcPayer::ROOT, IpcUsage::payload(64))]).expect("a charge");
     drop(Charged {
         value: Backing(&seen),
         charge,
@@ -313,7 +339,7 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             let (_, rights, child_id) = handles.resolve(child).expect("child identity");
             let payer = IpcPayer::of(arena, parent);
             let [payload, nested_payload] =
-                [(); 2].map(|()| Payload::allocate(payer, 32).expect("message payload"));
+                [(); 2].map(|()| Payload::allocate(payer.clone(), 32).expect("message payload"));
             arena
                 .retain(parent)
                 .expect("a writer reference keeps the parent alive");
@@ -451,10 +477,11 @@ fn pair_lifetime(checks: &mut Checks, baseline: Totals) {
                         leave_unread.then(|| arena.insert(Object::KernelTask).expect("dead carry"));
                     let live_carried =
                         leave_unread.then(|| arena.insert(Object::KernelTask).expect("live carry"));
-                    let dead_payload = leave_unread
-                        .then(|| Payload::allocate(payer, 32).expect("dead unread payload"));
+                    let dead_payload = leave_unread.then(|| {
+                        Payload::allocate(payer.clone(), 32).expect("dead unread payload")
+                    });
                     let live_payloads = [(); QUEUE_MESSAGES]
-                        .map(|()| Payload::allocate(payer, 32).expect("payload"));
+                        .map(|()| Payload::allocate(payer.clone(), 32).expect("payload"));
                     let retired = ipc::endpoint(arena, dead_id).expect("owned endpoint");
                     let survivor = ipc::endpoint(arena, live_id).expect("owned peer");
                     let queue_bytes = retired
@@ -857,7 +884,8 @@ fn process_control(checks: &mut Checks) {
 
     let heap = || memory::stats().expect("memory stats").heap_used;
     let before = heap();
-    let control = HandleState::allocate().expect("a process control");
+    let control = HandleState::allocate((crate::objects::jobs::JobId::Root, IpcPayer::ROOT))
+        .expect("a process control");
     let held = heap() - before;
     drop(control);
     checks
@@ -1563,4 +1591,280 @@ fn member_chunk_charges(checks: &mut Checks, baseline: Totals) {
     checks
         .check("member chunk charges grow at 17 threads and refund when the process is gone")
         .equals(assert_recount(PrivateBacking::default()), baseline);
+}
+
+fn job_tree(checks: &mut Checks, baseline: Totals) {
+    use crate::objects::jobs::JobId;
+    use abi::AxiomError;
+    use abi::job::{JobLimits, POLICY_ALL, POLICY_EXECUTE};
+
+    let mk = |p, l, pol| with_objects(|a, _| a.create_job(p, (l, pol)));
+    let recount = |extra: &[_]| {
+        assert_recount(PrivateBacking {
+            extra_charges: extra,
+            ..PrivateBacking::default()
+        })
+    };
+    let live_jobs = || crate::objects::stats().live(ObjectKind::Job);
+    let committed = |b| Totals {
+        reserved: Usage::memory(0),
+        committed: Usage::memory(b),
+    };
+
+    let mut chain = [ObjectId::from_raw(0); 7];
+    let mut parent = JobId::Root;
+    for slot in &mut chain {
+        *slot = mk(parent, JobLimits::UNLIMITED, POLICY_ALL).expect("depth <= 8");
+        parent = JobId::Child(*slot);
+    }
+    let ninth = mk(parent, JobLimits::UNLIMITED, POLICY_ALL);
+    let tight = mk(
+        JobId::Root,
+        JobLimits {
+            memory: 4096,
+            ..JobLimits::UNLIMITED
+        },
+        POLICY_ALL,
+    );
+    let _ = recount(&[]);
+    checks
+        .check("job chain reaches depth 8 and refuses depth 9 and tight limits")
+        .equals(
+            (ninth, tight),
+            (Err(AxiomError::Unsupported), Err(AxiomError::Unsupported)),
+        );
+
+    let [d2, d3, d4] = [chain[0], chain[1], chain[2]].map(JobId::Child);
+    let sib_id = mk(d2, JobLimits::UNLIMITED, POLICY_EXECUTE).expect("sibling");
+    let sib = JobId::Child(sib_id);
+    assert_eq!(
+        mk(sib, JobLimits::UNLIMITED, POLICY_ALL),
+        Err(AxiomError::AccessDenied)
+    );
+
+    let targets = [JobId::Root, d2, d3, d4, sib];
+    let mem = || with_objects(|a, _| targets.map(|j| a.job_info(j).expect("info").memory));
+    let [b0, b1, b2, b3, b4] = mem();
+    let (charge, ipc) = with_objects(|a, _| {
+        let res = a.reserve_charge_in(d3, 512);
+        let charge = a.commit_charge(res);
+        let [ipc] = IpcCharge::reserve([(a.ipc_payer(d3), IpcUsage::payload(128))]).expect("ipc");
+        (charge, ipc)
+    });
+    let _ = recount(&[(d3, committed(512), IpcUsage::payload(128))]);
+    checks
+        .check("a memory charge and IPC charge at depth 3 appear in every ancestor only")
+        .equals(mem(), [b0 + 640, b1 + 640, b2 + 640, b3, b4]);
+    drop(ipc);
+    with_objects(|a, _| a.give_back(charge));
+
+    let held = with_objects(|a, _| {
+        let res = a.reserve_charge_in(sib, 256);
+        a.commit_charge(res)
+    });
+    crate::objects::release(&[sib_id]);
+    let _ = recount(&[(sib, committed(256), IpcUsage::default())]);
+    let alive_held = live_jobs();
+    with_objects(|a, _| a.give_back(held));
+    checks
+        .check("a job outlives its last handle while a charge lives and frees on refund")
+        .equals((alive_held, live_jobs()), (8, 7));
+
+    crate::objects::release(&chain[..6]);
+    assert_eq!(live_jobs(), 7);
+    let _ = recount(&[]);
+    crate::objects::release(&[chain[6]]);
+    checks
+        .check("releasing depth 8 cascades across 7 empty ancestors back to baseline")
+        .equals((live_jobs(), recount(&[])), (0, baseline));
+}
+
+fn job_processes(checks: &mut Checks, baseline: Totals) {
+    use super::proxy::{DATA, PATH_A, Proxy, raw};
+    use crate::objects::jobs::JobId;
+    use crate::scheduler::{self, Block, ThreadState};
+    use abi::channel::{CallRequest, FOREVER};
+    use abi::job::{JobLimits, POLICY_ALL};
+    use abi::process::{Name, ProcessCreated, ProcessRequest};
+    use abi::{AxiomError, syscall, version, wait_set::SetEntry};
+
+    let mk =
+        |p| with_objects(|a, _| a.create_job(p, (JobLimits::UNLIMITED, POLICY_ALL))).expect("job");
+    let info = |j| with_objects(|a, _| a.job_info(j).expect("info"));
+    let live_jobs = || crate::objects::stats().live(ObjectKind::Job);
+    let recount = || assert_recount(PrivateBacking::default());
+    let d2_id = mk(JobId::Root);
+    let (d3_id, sb_id) = (mk(JobId::Child(d2_id)), mk(JobId::Child(d2_id)));
+    let [d2, d3, sb] = [d2_id, d3_id, sb_id].map(JobId::Child);
+    let sb_base = info(sb).memory;
+
+    let (mut p, _) = Proxy::in_job(d3, &[]);
+    let rw = u64::from((Rights::READ | Rights::WRITE).bits());
+    let before = [d3, d2, sb].map(|job| info(job).memory);
+    let memory = p
+        .call(syscall::MEMORY_CREATE, [user::PAGE_SIZE, rw, 0, 0, 0])
+        .expect("mem");
+    let bytes = user::PAGE_SIZE
+        + (size_of::<memory::frame::Frame>() + crate::objects::ObjectArena::SLOT_BYTES) as u64;
+    assert_eq!(
+        [d3, d2, sb].map(|job| info(job).memory),
+        [before[0] + bytes, before[1] + bytes, before[2]]
+    );
+    p.close(Handle::from_raw(
+        u32::try_from(memory).expect("handle fits"),
+    ))
+    .expect("close memory");
+    assert_eq!([d3, d2, sb].map(|job| info(job).memory), before);
+
+    p.call(syscall::THREAD_CREATE, [0; 5]).expect("thread");
+    let (c1, c2) = msg::pair(&mut p, 128, 1);
+    msg::send(&mut p, c1, &[7u8; 64], &[]).expect("msg");
+    let ws = p
+        .call(syscall::WAIT_SET_CREATE, [4, 0, 0, 0, 0])
+        .expect("ws");
+    let w = SetEntry {
+        handle: raw(c2),
+        conditions: Conditions::READABLE.bits(),
+        ..SetEntry::default()
+    };
+    p.write(PATH_A, &w.encode());
+    p.call(syscall::WAIT_SET_ADD, [ws, PATH_A, 0, 0, 0])
+        .expect("ws add");
+    MAX_QUEUE_BYTES.store(0, Ordering::Relaxed);
+    WATCH_QUEUES.store(true, Ordering::Relaxed);
+    p.close(c2)
+        .expect("detach child job queue with an unread payload");
+    WATCH_QUEUES.store(false, Ordering::Relaxed);
+    assert_ne!(MAX_QUEUE_BYTES.load(Ordering::Relaxed), 0);
+
+    let before_child = info(d3).memory;
+    let req = ProcessRequest {
+        job: 0,
+        fault_port: 0,
+        version: version::CURRENT,
+        flags: 0,
+        name: Name::EMPTY,
+    }
+    .encode();
+    let spawn_empty = |p: &mut Proxy| {
+        p.write(PATH_A, &req);
+        p.call(syscall::PROCESS_CREATE, [PATH_A, DATA, 0, 0, 0])
+            .expect("child");
+        let mut out = [0u8; ProcessCreated::SIZE];
+        p.read(DATA, &mut out);
+        ProcessCreated::decode(&out).expect("created")
+    };
+    let k1 = spawn_empty(&mut p);
+    assert_eq!([d3, d2, sb].map(|j| info(j).processes), [2, 2, 0]);
+    assert!(info(d3).memory > before_child);
+    let _ = recount();
+    let bad = [raw(k1.process), DATA, 0, PATH_A, 0];
+    assert!(p.call(syscall::PROCESS_INSTALL, bad) == Err(AxiomError::InvalidArgument));
+    assert_eq!(info(d3).processes, 2);
+    p.close(k1.process).expect("close");
+    p.close(k1.address_space).expect("close");
+    assert_eq!([d3, d2].map(|j| info(j).processes), [1, 1]);
+    let k2 = spawn_empty(&mut p);
+    let end_args = [raw(k2.process), 0, 0, 0, 0];
+    p.call(syscall::PROCESS_END, end_args).expect("end");
+    p.call(syscall::PROCESS_END, end_args).expect("end");
+    assert_eq!(info(d3).processes, 1);
+    p.close(k2.process).expect("close");
+    p.close(k2.address_space).expect("close");
+    assert_eq!(info(sb).memory, sb_base);
+    let _ = recount();
+
+    let (sender, _) = msg::pair(&mut p, 128, 1);
+    msg::send(&mut p, sender, &[1; 64], &[]).expect("unread payload for reaper");
+    crate::objects::release(&[d3_id]);
+    let pid = process::object_id(p.process()).expect("pid");
+    WATCH_SETTLEMENT.store(pid.to_raw(), Ordering::Relaxed);
+    with_objects(|a, _| process::end(a, pid, crate::objects::ProcessState::Killed));
+    while !with_objects(|a, _| process::is_settled(a, pid)) {
+        scheduler::kernel_wait(|| false);
+    }
+    WATCH_SETTLEMENT.store(0, Ordering::Relaxed);
+    let settled = (
+        info(d3).processes,
+        SETTLED_MEMORY.load(Ordering::Relaxed),
+        SAW_PAYLOAD_STEP.load(Ordering::Relaxed),
+        live_jobs(),
+    );
+    let process_shell =
+        (crate::objects::PROCESS_BYTES + crate::objects::ObjectArena::SLOT_BYTES) as u64;
+    let _ = recount();
+    drop(p);
+    process::usermode::drain_spare_stacks();
+    checks
+        .check("depth-3 process charges all resources and children and keeps its job until reaped")
+        .equals(
+            (settled, live_jobs(), info(d2).processes),
+            ((0, process_shell, true, 3), 2, 0),
+        );
+
+    let sa_id = mk(d2);
+    let sa = JobId::Child(sa_id);
+    let (mut a, _) = Proxy::in_job(sa, &[]);
+    let (mut b, _) = Proxy::in_job(sb, &[]);
+    let (a_end, b_end) = msg::connect(&mut a, &mut b);
+    let base = [info(sa).memory, info(sb).memory];
+    let check_msg = |tx: &mut Proxy, rx: &mut Proxy, (te, re): (Handle, Handle)| {
+        msg::send(tx, te, &[1u8; 64], &[]).expect("send");
+        assert_eq!([info(sa).memory, info(sb).memory], [base[0], base[1] + 64]);
+        recount();
+        assert_eq!(msg::receive(rx, re, 64, 0).expect("rx").0.len(), 64);
+    };
+    check_msg(&mut a, &mut b, (a_end, b_end));
+    check_msg(&mut b, &mut a, (b_end, a_end));
+
+    let call_req = CallRequest {
+        request_bytes: DATA,
+        request_length: 4,
+        reply_bytes: DATA + 256,
+        reply_capacity: 64,
+        info: msg::INFO,
+        ..CallRequest::default()
+    }
+    .encode();
+    let do_call = |c: &mut Proxy, s: &mut Proxy, (ce, se): (Handle, Handle), mid: &dyn Fn()| {
+        c.write(DATA, b"ping");
+        c.write(PATH_A, &call_req);
+        c.post(syscall::CHANNEL_CALL, [raw(ce), PATH_A, FOREVER, 0, 0]);
+        let latest = scheduler::clock::ticks() + 2_000;
+        while !matches!(
+            scheduler::state(c.slot()),
+            ThreadState::Blocked(Block::Message { .. })
+        ) {
+            assert!(!c.is_done(), "call returned before parking");
+            assert!(scheduler::clock::ticks() < latest, "call did not park");
+            scheduler::kernel_yield();
+        }
+        mid();
+        let (req, _, _) = msg::receive(s, se, 64, 0).expect("srv rx");
+        msg::send(s, se, &req, &[]).expect("srv reply");
+        assert_eq!(c.finish(), Ok(0));
+        let mut got = [0u8; 4];
+        c.read(DATA + 256, &mut got);
+        assert_eq!(&got, b"ping");
+    };
+    for warmed in [false, true] {
+        let starts = LOCAL_CALL_STARTS.load(Ordering::Relaxed);
+        do_call(&mut a, &mut b, (a_end, b_end), &|| {
+            assert!(info(sa).memory > base[0] && info(sb).memory > base[1]);
+            recount();
+        });
+        do_call(&mut b, &mut a, (b_end, a_end), &|| {
+            assert!(info(sa).memory == base[0] && info(sb).memory > base[1]);
+            recount();
+        });
+        if warmed {
+            assert_eq!(LOCAL_CALL_STARTS.load(Ordering::Relaxed), starts + 2);
+        }
+    }
+    drop((a, b));
+    crate::objects::release(&[sa_id, sb_id, d2_id]);
+    process::usermode::drain_spare_stacks();
+    checks
+        .check("sibling jobs attribute cross-job messages and calls and return to baseline")
+        .equals((live_jobs(), recount()), (0, baseline));
 }

@@ -42,8 +42,8 @@ use object_arena::ObjectId;
 
 use super::{
     HandleRef, HandleState, Object, ObjectArena, Process, ProcessState, Released, arena_error,
-    assert_unwatched, conditions, device, drop_reference, fault_port, release_for, release_object,
-    release_queue_step, wait_set, with_objects,
+    assert_unwatched, conditions, device, drop_reference, fault_port, jobs::JobId, release_for,
+    release_object, release_queue_step, wait_set, with_objects,
 };
 use crate::filesystem::{
     self,
@@ -460,8 +460,21 @@ fn complete_step(
             Some(queue)
         } else {
             assert!(queue.pop().is_none());
-            queue.free(arena)
+            if queue.payer() != JobId::Root && payloads.has_payload() {
+                // Keep the handoff and its payer until the next ready step frees the ring.
+                Some(queue)
+            } else {
+                queue.free(arena)
+            }
         };
+        #[cfg(feature = "test-jobs-root")]
+        if payloads.has_payload() {
+            let pending = work_item(arena, id)
+                .queue
+                .as_ref()
+                .map(|queue| queue.payer());
+            crate::tests::jobs_root::reaper_payload_step(id, pending);
+        }
     }
     let disk = match part.object.take() {
         Some(Object::File(file)) => {
@@ -838,6 +851,8 @@ fn settle(arena: &mut ObjectArena, id: ObjectId) {
     ending.teardown.stage = Stage::Settled;
     let server = ending.teardown.served_by;
     let has_drops = ending.teardown.drops != 0;
+    #[cfg(feature = "test-jobs-root")]
+    crate::tests::jobs_root::reaper_settled(arena, id);
     #[cfg(feature = "test-smp-unmap")]
     crate::tests::smp_unmap::confirmation::settled_process();
     conditions::changed(arena, id, Conditions::SETTLED);

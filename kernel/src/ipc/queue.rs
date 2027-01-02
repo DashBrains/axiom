@@ -8,7 +8,7 @@ use object_arena::ObjectId;
 
 use super::{Message, MessageQueue, NativeMessage, Payload};
 use crate::memory::heap;
-use crate::objects::jobs::{Charge, Charged};
+use crate::objects::jobs::{Charge, Charged, JobId};
 use crate::objects::{HandleRef, ObjectArena};
 
 struct Work {
@@ -28,12 +28,12 @@ pub(super) struct Record<Q> {
 impl<Q> Record<Q> {
     fn allocate(
         arena: &mut ObjectArena,
-        external_bytes: usize,
+        (job, external_bytes): (JobId, usize),
         initialize: impl FnOnce(Box<MaybeUninit<Self>>) -> Result<Box<Self>, AxiomError>,
     ) -> Result<Box<Self>, AxiomError> {
         #[cfg(feature = "job-recount")]
         let recount_slot = arena.queue_recount.reserve()?;
-        let stage = match arena.stage(size_of::<Self>() + external_bytes, || {
+        let stage = match arena.stage_in((job, size_of::<Self>() + external_bytes), || {
             initialize(heap::allocate_uninit()?)
         }) {
             Ok(stage) => stage,
@@ -74,9 +74,9 @@ impl<Q> Drop for Record<Q> {
 }
 
 impl Record<MessageQueue> {
-    pub(super) fn legacy(arena: &mut ObjectArena) -> Result<Box<Self>, AxiomError> {
+    pub(super) fn legacy(arena: &mut ObjectArena, job: JobId) -> Result<Box<Self>, AxiomError> {
         let slots = QUEUE_MESSAGES * size_of::<Message>();
-        Self::allocate(arena, slots, |backing| {
+        Self::allocate(arena, (job, slots), |backing| {
             let queue = heap::provision(slots, || MessageQueue::new(QUEUE_MESSAGES))
                 .map_err(|_| AxiomError::OutOfMemory)?;
             assert_eq!(queue.backing_bytes(), slots, "legacy queue charge");
@@ -106,8 +106,8 @@ impl NativeQueue {
         Self(None)
     }
 
-    pub(super) fn allocate(arena: &mut ObjectArena) -> Result<Self, AxiomError> {
-        Record::allocate(arena, 0, |backing| Ok(Self::initialize(backing)))
+    pub(super) fn allocate(arena: &mut ObjectArena, job: JobId) -> Result<Self, AxiomError> {
+        Record::allocate(arena, (job, 0), |backing| Ok(Self::initialize(backing)))
             .map(|record| Self(Some(record)))
     }
 
@@ -269,9 +269,26 @@ impl QueuePayloads {
         #[cfg(feature = "job-recount")]
         refund: None,
     };
+
+    pub(crate) fn has_payload(&self) -> bool {
+        self.payloads
+            .iter()
+            .any(|payload| !payload.as_slice().is_empty())
+    }
 }
 
 impl DetachedQueue {
+    pub(crate) fn payer(&self) -> JobId {
+        let charge = match &self.0 {
+            Backing::Native(record) => &record.charge,
+            Backing::Legacy(record) => &record.charge,
+        };
+        charge
+            .as_ref()
+            .unwrap_or_else(|| panic!("detached queue has no charge"))
+            .payer()
+    }
+
     pub(super) fn legacy(record: Box<Record<MessageQueue>>, completion: Option<ObjectId>) -> Self {
         Self::new(Backing::Legacy(record), completion)
     }
@@ -289,12 +306,23 @@ impl DetachedQueue {
     pub(crate) fn publish(_arena: &mut ObjectArena, queue: Option<Self>) -> Option<Self> {
         #[cfg(feature = "job-recount")]
         if let Some(queue) = &queue {
-            let slot = match &queue.0 {
-                Backing::Native(record) => record.recount_slot,
-                Backing::Legacy(record) => record.recount_slot,
+            let (slot, fixed, payload) = match &queue.0 {
+                Backing::Native(record) => (
+                    record.recount_slot,
+                    size_of_val(record.as_ref()),
+                    record
+                        .queue
+                        .slots
+                        .iter()
+                        .flatten()
+                        .map(|message| message.payload.backing_bytes())
+                        .sum(),
+                ),
+                Backing::Legacy(record) => (record.recount_slot, record.backing_bytes(), 0),
             };
-            let (fixed, payload, _) = queue.chain_backing();
-            _arena.queue_recount.detach(slot, (fixed, payload));
+            _arena
+                .queue_recount
+                .detach(slot, (queue.payer(), fixed, payload));
         }
         queue
     }
@@ -404,31 +432,19 @@ impl DetachedQueue {
         next
     }
 
-    #[cfg(feature = "job-recount")]
-    pub(crate) fn chain_backing(&self) -> (usize, usize, usize) {
+    #[cfg(feature = "test-jobs-root")]
+    pub(crate) fn chain_backing_bytes(&self) -> usize {
         let mut next = Some(self);
         let mut fixed = 0;
-        let mut payload = 0;
-        let mut queues = 0;
         while let Some(queue) = next {
-            queues += 1;
             let (bytes, work) = match &queue.0 {
-                Backing::Native(record) => {
-                    payload += record
-                        .queue
-                        .slots
-                        .iter()
-                        .flatten()
-                        .map(|message| message.payload.backing_bytes())
-                        .sum::<usize>();
-                    (size_of_val(record.as_ref()), &record.work)
-                }
+                Backing::Native(record) => (size_of_val(record.as_ref()), &record.work),
                 Backing::Legacy(record) => (record.backing_bytes(), &record.work),
             };
             fixed += bytes;
             next = work.as_ref().and_then(|work| work.next.as_ref());
         }
-        (fixed, payload, queues)
+        fixed
     }
 
     #[cfg(feature = "test-smp-holds")]

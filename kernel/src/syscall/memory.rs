@@ -100,20 +100,21 @@ pub(super) fn create(
         return Err(AxiomError::InvalidArgument.into());
     }
     // Checked again below. Refusing now saves the work.
-    with_own_handles(caller, |arena, handles| {
+    let job = with_own_handles(caller, |arena, handles| {
         if !arena.has_free_slot() {
             return Err(AxiomError::OutOfMemory);
         }
-        handles.check_room(1)
+        handles.check_room(1)?;
+        Ok(handles.job())
     })?;
 
     let count = size / user::PAGE_SIZE;
-    let mut pages = match Pages::promise(count) {
+    let mut pages = match Pages::promise_in(job, count) {
         Ok(pages) => pages,
         Err(memory::MemoryError::OutOfFrames)
             if crate::process::usermode::drain_spare_stacks() != 0 =>
         {
-            Pages::promise(count).map_err(AxiomError::from)?
+            Pages::promise_in(job, count).map_err(AxiomError::from)?
         }
         Err(error) => return Err(AxiomError::from(error).into()),
     };

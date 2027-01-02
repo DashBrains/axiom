@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use super::{EMPTY_WAITERS, Interest, NativeQueue, Waiters, calls::Entries, waiter_list};
 use crate::memory::heap;
 use crate::objects::ObjectArena;
-use crate::objects::jobs::{Charge, Charged, IpcRecord};
+use crate::objects::jobs::{Charge, Charged, IpcPayer, IpcRecord, JobId};
 use crate::scheduler::WaitList;
 use crate::synchronization::{Lock, LockGuard, LockName};
 
@@ -20,6 +20,7 @@ pub(super) struct Shared {
     value: Lock<Pair>,
     // The frozen table and OBJECTS own this mark across the three walks.
     withdrawing: AtomicBool,
+    pub(super) payer: IpcPayer,
 }
 
 impl Shared {
@@ -180,6 +181,7 @@ impl Pair {
 
     pub(super) fn allocate(
         arena: &mut ObjectArena,
+        job: JobId,
         rights: [Rights; 2],
     ) -> Result<Control, AxiomError> {
         let [first, second] = rights.map(|rights| End {
@@ -193,7 +195,8 @@ impl Pair {
             waiters: EMPTY_WAITERS,
             watched: false,
         });
-        let stage = arena.stage(size_of::<Backing>(), || {
+        let payer = arena.ipc_payer(job);
+        let stage = arena.stage_in((job, size_of::<Backing>()), || {
             Arc::try_new_in(
                 Shared {
                     value: Lock::new(
@@ -207,6 +210,7 @@ impl Pair {
                         },
                     ),
                     withdrawing: AtomicBool::new(false),
+                    payer,
                 },
                 PairAllocator,
             )

@@ -765,6 +765,10 @@ pub(super) fn registrations() -> u32 {
                     let [set] = set.as_ref();
                     set.waiters.len()
                 }
+                Object::Job(job) => {
+                    let [job] = job.as_ref();
+                    job.waiters.len()
+                }
                 Object::Console
                 | Object::KernelTask
                 | Object::Heap

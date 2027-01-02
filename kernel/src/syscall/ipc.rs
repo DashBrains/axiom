@@ -429,6 +429,7 @@ fn is_ready(arena: &ObjectArena, object: &Object) -> Result<bool, AxiomError> {
         | Object::DevicesRoot
         | Object::Device(_)
         | Object::FaultPort(_)
+        | Object::Job(_)
         | Object::Interrupt(_) => Err(AxiomError::WrongKind),
     }
 }

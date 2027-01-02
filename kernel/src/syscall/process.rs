@@ -93,7 +93,7 @@ pub(super) fn spawn(
     check_granted_rights(grants.iter().map(|&(_, rights)| rights))?;
 
     let mut args = [0u8; MAX_ARGS];
-    let description = Held::new(complete(caller, |round| {
+    let (description, job) = complete(caller, |round| {
         let id = round.handles.get(file, program)?;
         let source = round.memory.check(round.arena, &args_source)?;
         // `create` checks the grants when it takes them, after the image. A
@@ -109,12 +109,13 @@ pub(super) fn spawn(
         let present = round.memory.ready()?;
 
         source.read_to(&present, &mut args)?;
-        Held::take(round.arena, id)
-    })?);
+        Ok((Held::take(round.arena, id)?, round.handles.job()))
+    })?;
+    let description = Held::new(description);
     let args = args.get(..args_length).ok_or(AxiomError::InvalidArgument)?;
 
     let turn = description.file_turn()?;
-    let image = loader::read_program(description.node())?;
+    let image = loader::read_program(job, description.node())?;
     drop(turn);
     let mut slot = None;
     let built = create(
@@ -233,7 +234,7 @@ fn check_context(
 pub(super) fn create_empty(caller: ObjectId, request: u64, result: u64) -> Result<u64, CallError> {
     let source = UserBuffer::<Read>::new(request, ProcessRequest::SIZE as u64)?;
     let result = UserBuffer::<Write>::new(result, ProcessCreated::SIZE as u64)?;
-    let request = complete(caller, |round| {
+    let (request, job) = complete(caller, |round| {
         let source = round.memory.check(round.arena, &source)?;
         let present = round.memory.ready()?;
         let mut record = [0; ProcessRequest::SIZE];
@@ -249,9 +250,9 @@ pub(super) fn create_empty(caller: ObjectId, request: u64, result: u64) -> Resul
         round.memory.settled()?;
         check_context((round.arena, round.handles), caller, request)?;
         EmptyProcess::check_room(round.arena, round.handles)?;
-        Ok(request)
+        Ok((request, round.handles.job()))
     })?;
-    let mut child = EmptyProcess::new(request)?;
+    let mut child = EmptyProcess::new_in(job, request)?;
     complete(caller, |round| {
         let destination = round.memory.check(round.arena, &result)?;
         round.memory.settled()?;
