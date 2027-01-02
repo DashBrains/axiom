@@ -354,10 +354,9 @@ impl Guard<'_> {
         let Phase::Arrived(reply) = core::mem::replace(&mut self.phase, Phase::Delivered) else {
             panic!("delivered reply disappeared");
         };
-        super::remove_holds(
-            &mut self.pair.end_mut(self.record.side).carries,
-            count_endpoints(reply.handles()),
-        );
+        self.pair
+            .end_mut(self.record.side)
+            .remove_holds(count_endpoints(reply.handles()));
         reply
     }
 }
@@ -439,9 +438,15 @@ impl DetachedCall {
 /// route when a reply is still due. The caller frees the detached backing.
 pub(crate) fn take(
     state: &mut HandleState,
-    (thread, references): (ObjectId, &mut [Option<HandleRef>; 1 + MESSAGE_HANDLES]),
+    (member, references): (
+        (crate::objects::MemberIndex, ObjectId),
+        &mut [Option<HandleRef>; 1 + MESSAGE_HANDLES],
+    ),
 ) -> Option<DetachedCall> {
-    let slot = state.local.reply_cleanup(thread);
+    let slot = state
+        .local
+        .reply_cleanup_at(member)
+        .unwrap_or_else(|| panic!("a call lost its process membership"));
     let active = &slot.as_ref()?.call;
     {
         let mut call = active.lock();
@@ -456,7 +461,7 @@ pub(crate) fn take(
             }
             Phase::Arrived(reply) => {
                 let count = count_endpoints(reply.handles());
-                super::remove_holds(&mut call.pair.end_mut(side).carries, count);
+                call.pair.end_mut(side).remove_holds(count);
             }
             Phase::Failed | Phase::Delivered => {}
         }

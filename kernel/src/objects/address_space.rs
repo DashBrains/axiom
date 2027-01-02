@@ -200,10 +200,6 @@ impl SpaceState {
         &mut self.waiters
     }
 
-    pub(crate) const fn word_waiters(&self) -> &WaitList {
-        &self.word_waiters
-    }
-
     pub(crate) const fn word_waiters_mut(&mut self) -> &mut WaitList {
         &mut self.word_waiters
     }

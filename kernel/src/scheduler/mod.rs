@@ -756,14 +756,16 @@ impl Scheduler {
     fn wake_exact(
         &mut self,
         place: ThreadPlace,
-        before_wake: &mut impl FnMut(&mut SlotInner),
+        before_wake: &mut impl FnMut(&mut SlotInner) -> bool,
     ) -> (bool, bool) {
         let index = place.index();
         let Some(slot) = self.slot_for_place(place) else {
             return (false, false);
         };
         let inner = self.slot_inner_mut(slot);
-        before_wake(inner);
+        if !before_wake(inner) {
+            return (false, false);
+        }
         slot.woken.store(true, Ordering::Relaxed);
         let prev_kind = inner.queue.kind;
         if prev_kind == QueueKind::Runnable {
@@ -1583,7 +1585,10 @@ pub(crate) fn expect_page(space: ObjectId, deadline: u64) {
     with_current(|slot| slot.page_wait = PageWait::Until { space, deadline });
 }
 
-fn wake_places_with(places: &[ThreadPlace], mut before_wake: impl FnMut(&mut SlotInner)) -> usize {
+fn wake_places_with(
+    places: &[ThreadPlace],
+    mut before_wake: impl FnMut(&mut SlotInner) -> bool,
+) -> usize {
     if places.is_empty() {
         return 0;
     }
@@ -1644,13 +1649,22 @@ pub(crate) fn wake_slot(slot: usize) {
 
 /// Wakes every thread in `places` whose slot still matches its exact generation.
 pub(crate) fn wake_places(places: &[ThreadPlace]) {
-    let woken = wake_places_with(places, |_| {});
+    let woken = wake_places_with(places, |_| true);
     #[cfg(feature = "linux-cost-hooks")]
     if woken != 0 {
         crate::tests::linux_cost::wakes_count(woken);
     }
     #[cfg(not(feature = "linux-cost-hooks"))]
     let _ = woken;
+}
+
+/// Wakes every thread in `places` except those blocked on a word wait, which
+/// needs no handle. Checking `SlotInner::state` directly avoids walking
+/// `Space::word_waiters` and survives moving private word waits under `Space`.
+pub(crate) fn wake_handle_waiters(places: &[ThreadPlace]) {
+    let _ = wake_places_with(places, |inner| {
+        !matches!(inner.state, ThreadState::Blocked(Block::Word { .. }))
+    });
 }
 
 /// Finds the first live, unmarked user thread matching `predicate` without
@@ -1705,6 +1719,7 @@ pub(crate) fn refuse_page_places(space: ObjectId, places: &[ThreadPlace]) {
         {
             entry.page_wait = PageWait::Refused;
         }
+        true
     });
 }
 

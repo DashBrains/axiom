@@ -1,5 +1,33 @@
 # Axiom status
 
+## M45 step 10b, piece 4. 1,024 user threads, O(1) call cleanup, and IPC counters
+
+Complete. Published `CallerIdentity::member_index` (`scheduler/identity.rs`,
+`process/mod.rs`) so `message_call`, `start_local`, and `ipc::calls::take` look
+up `reply_cleanup_at` and `active_call_at` in O(1) with `ObjectId` checks.
+Replaced `handles_changed`'s per-chunk `Space::word_waiters` walk with
+`scheduler::wake_handle_waiters`, skipping `Block::Word` directly in `SCHEDULER`
+so it stays O(1) per member and survives moving private word waits under `Space`.
+Split packed `carries`/`queue_counts` on `ipc::pair::End` and legacy `Endpoint`
+into `holds: u16` and `queued_in: u32`. Raised `KERNEL_STACK_SLOTS` from 32 to
+1,024, prepared all 32 user stack leaf tables in `usermode::init`, deleted
+`TestStackPool`, and updated `threads`, `threads-negative`, and `smp-ipc` to run
+more than 32 (and up to 273) real ring-3 threads on real guarded stacks. No new
+dependency is added.
+
+- Changed: `kernel/src/scheduler/{identity,mod,wait_list}.rs`,
+  `kernel/src/objects/{address_space,handles}.rs`, `kernel/src/process/{mod,usermode}.rs`,
+  `kernel/src/syscall/{handles,messages,process,message_call,message_call/start_local}.rs`,
+  `kernel/src/ipc/{mod,pair,calls}.rs`,
+  `kernel/src/tests/{threads,threads_negative,futex/mod,smp_ipc/multi}.rs`,
+  `docs/adr/{0062-several-cpus,0063-delegated-process-control,0067-root-job-accounting}.md`,
+  `docs/{invariants,status}.md`.
+- Verification: `tools/check-layout.sh`, `cargo fmt --all --check`, `cargo deny check`,
+  workspace Clippy, host tests, and Clippy across touched kernel test features passed
+  on a Mac. Full QEMU suite runs on the pull request; mutation and hold scripts run
+  locally.
+- Next: M45 step 11a not started.
+
 ## M45 step 10b, piece 3. Up to 256 threads in one process
 
 Complete. Replaced `ProcessLocal::threads` and `replies` (`objects/handles.rs`)

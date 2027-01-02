@@ -344,7 +344,7 @@ fn send_round(
     pair.check_commit(ticket);
     drop(pair);
     drop(space);
-    wake_moves(round, caller, (requests, &transfers, effects));
+    wake_moves(round, (requests, &transfers, effects));
     #[cfg(feature = "test-smp-holds")]
     if matches!(reply, Some(ReplyRoute::Deliver(_))) {
         crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Reply);
@@ -382,11 +382,10 @@ fn copy_reply(call: &mut calls::Call, (payload, copy): (&CheckedBuffer<'_, Read>
     payload.read_part_in(copy, (2, rest));
 }
 
-/// Lets the other threads of `caller` look again after a commit that took
+/// Lets the other threads of the caller look again after a commit that took
 /// handles out of its table.
 pub(super) fn wake_moves(
     round: &mut Round<'_>,
-    caller: ObjectId,
     (requests, transfers, effects): (&[Request], &Transfers, &SendEffects),
 ) {
     let mut moved = false;
@@ -399,7 +398,7 @@ pub(super) fn wake_moves(
         }
     }
     if moved {
-        process::handles_changed(round.arena, caller, (round.handles, round.local));
+        process::handles_changed(round.arena, (round.handles, round.local));
     }
 }
 

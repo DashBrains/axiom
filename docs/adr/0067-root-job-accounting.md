@@ -33,7 +33,7 @@ growth chunk to the process job and refunding growth chunks when the process is
 gone.
 
 Scheduler slots live in nonmoving 16-slot heap slabs (one slab installed at
-boot, growing up to the current 32-slot cap). The kernel reserves a slab's
+boot, growing up to 64 slabs for the 1,024-slot cap). The kernel reserves a slab's
 full layout in the root job under `OBJECTS`, initializes it in place on the
 heap outside `SCHEDULER`, publishes it under `SCHEDULER`, and commits the
 charge to a vacant scheduler bucket. Creating a thread moves one slot's
@@ -64,8 +64,8 @@ together.
 
 For a conservative box estimate, 2,048 records of 440 bytes would add
 901,120 bytes. This prices every arena entry as a process record,
-which is larger than a thread or wait-set record. At most 32 live
-thread fault records add up to 8,448 bytes. Doubling the cap would add
+which is larger than a thread or wait-set record. Up to 1,024 live
+thread fault records add up to 270,336 bytes. Doubling the cap would add
 1,146,880 bytes to the arena and box estimate. Queue payloads, per-entry
 wait-set storage, other kernel data and fragmentation can still cause
 `OutOfMemory` before either the arena or the handle table reaches its

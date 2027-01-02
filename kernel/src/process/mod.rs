@@ -1254,16 +1254,6 @@ impl LiveBatch {
     const fn is_empty(&self) -> bool {
         self.len == 0
     }
-
-    fn remove(&mut self, target: ThreadPlace) {
-        if let Some(pos) = self.as_slice().iter().position(|&place| place == target) {
-            self.len -= 1;
-            let last = self.places.get(self.len).copied();
-            if let (Some(last), Some(dst)) = (last, self.places.get_mut(pos)) {
-                *dst = last;
-            }
-        }
-    }
 }
 
 /// Visits the live thread places of the process `id` in batches of at most
@@ -1286,14 +1276,13 @@ pub(crate) fn for_each_live_batch(
     }
 }
 
-/// Tells the process `id` that a handle has left its table `handles`, or lost
+/// Tells a process that a handle has left its table `handles`, or lost
 /// rights. Each of its threads may wait on that handle, so all of them check
 /// again (S6), except those that wait for a word, which needs no handle. Without a
 /// handle to read the console with, the process gives up its claim to the input.
 #[inline(never)]
 pub(crate) fn handles_changed(
     arena: &ObjectArena,
-    id: ObjectId,
     (handles, local): (&ProcessHandles, &mut ProcessLocal),
 ) {
     local.update_input_claim(handles);
@@ -1301,35 +1290,10 @@ pub(crate) fn handles_changed(
         return;
     }
 
-    let space = address_space_id(arena, id)
-        .and_then(|space| arena.get(space).map_err(arena_error))
-        .ok()
-        .and_then(|object| {
-            if let Object::AddressSpace(space) = object {
-                Some(space)
-            } else {
-                None
-            }
-        });
     for chunk in 0..local.installed_chunks() {
-        let members = local.chunk_threads(chunk);
-        let mut to_wake = LiveBatch::from_members(arena, &members);
-        if to_wake.is_empty() {
-            continue;
-        }
-        if let Some(space) = space
-            && members
-                .into_iter()
-                .flatten()
-                .any(|m| thread_ref(arena, m).is_ok_and(|t| t.word.is_some()))
-        {
-            space
-                .lock()
-                .word_waiters()
-                .for_each(|place, _| to_wake.remove(place));
-        }
+        let to_wake = LiveBatch::from_members(arena, &local.chunk_threads(chunk));
         if !to_wake.is_empty() {
-            scheduler::wake_places(to_wake.as_slice());
+            scheduler::wake_handle_waiters(to_wake.as_slice());
         }
     }
 }
@@ -1340,6 +1304,7 @@ pub(crate) fn caller_identity(
     (process, thread): (ObjectId, ObjectId),
 ) -> Result<scheduler::CallerIdentity, AxiomError> {
     let owner = process_ref(arena, process)?;
+    let member_index = thread_ref(arena, thread)?.member_index;
     let space = owner.address_space.ok_or(AxiomError::InvalidHandle)?;
     let root = arena
         .get(space)
@@ -1349,6 +1314,7 @@ pub(crate) fn caller_identity(
     Ok(scheduler::CallerIdentity {
         process,
         thread,
+        member_index,
         space,
         root,
         label: owner.label,

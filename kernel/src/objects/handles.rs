@@ -237,17 +237,28 @@ impl ProcessLocal {
             .find_map(|c| c.threads.iter().copied().flatten().next())
     }
 
-    #[cfg(feature = "test-threads")]
     pub(crate) fn reply_cleanup_at(
         &mut self,
-        index: MemberIndex,
-        thread: ObjectId,
+        (index, thread): (MemberIndex, ObjectId),
     ) -> Option<&mut Option<CallCleanup>> {
         self.matching_chunk_mut(index, thread)?
             .replies
             .get_mut(index.parts().1)
     }
 
+    pub(crate) fn active_call_at(
+        &self,
+        (index, thread): (MemberIndex, ObjectId),
+    ) -> Option<&Active> {
+        let (c, o) = index.parts();
+        let chunk = self.chunks.get(c)?.as_deref()?;
+        if chunk.threads.get(o).copied().flatten() != Some(thread) {
+            return None;
+        }
+        Some(&chunk.replies.get(o)?.as_ref()?.call)
+    }
+
+    #[cfg(feature = "test-msg-call")]
     pub(crate) fn reply_cleanup(&mut self, thread: ObjectId) -> &mut Option<CallCleanup> {
         let (c, o) = self
             .find_entry(Some(thread))
@@ -259,6 +270,7 @@ impl ProcessLocal {
             .unwrap_or_else(|| panic!("a call lost its process membership"))
     }
 
+    #[cfg(feature = "test-msg-call")]
     pub(crate) fn active_call(&self, thread: ObjectId) -> Option<&Active> {
         let (c, o) = self.find_entry(Some(thread))?.parts();
         let chunk = self.chunks.get(c)?.as_deref()?;

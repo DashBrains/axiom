@@ -8,7 +8,7 @@ use abi::version::Version;
 use object_arena::ObjectId;
 
 use crate::memory::RegisteredRoot;
-use crate::objects::{HandleState, address_space::SpaceState};
+use crate::objects::{HandleState, MemberIndex, address_space::SpaceState};
 use crate::synchronization::Lock;
 
 use super::{ThreadSlot, cpu};
@@ -19,6 +19,7 @@ use super::{ThreadSlot, cpu};
 pub(crate) struct CallerIdentity {
     pub(crate) process: ObjectId,
     pub(crate) thread: ObjectId,
+    pub(crate) member_index: MemberIndex,
     pub(crate) space: ObjectId,
     pub(crate) root: RegisteredRoot,
     pub(crate) label: u64,
