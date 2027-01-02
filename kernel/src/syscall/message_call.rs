@@ -393,6 +393,7 @@ fn allocate_reply(
     let payload = Payload::allocate_buffer(input.reply.bytes.len(), &charge)?;
     Active::allocate(
         endpoint,
+        charge,
         (
             input.handle,
             place,
@@ -408,7 +409,6 @@ fn allocate_reply(
                 phase: Phase::Waiting,
             },
         ),
-        charge,
     )
 }
 
@@ -455,6 +455,8 @@ fn continue_round(
         .active_call(thread)
         .unwrap_or_else(|| panic!("committed call lost its owner"));
     let mut call = active.lock();
+    #[cfg(feature = "test-smp-ipc")]
+    let ticket = call.ticket();
     let place = scheduler::current_place();
     if core::mem::take(linked) {
         call.peer_waiters().remove(place, 0);
@@ -467,6 +469,8 @@ fn continue_round(
             scheduler::clear_wake_only();
             call.peer_waiters().push_back((place, 0, thread));
             *linked = true;
+            #[cfg(feature = "test-smp-ipc")]
+            call.check_commit(ticket);
             Ok(Some(Block::Message {
                 deadline: call.deadline,
             }))
@@ -480,6 +484,8 @@ fn continue_round(
             bytes.write_part_in(&copy, (0, payload));
             info.write_part_in(&copy, (0, &header));
             let _ = call.deliver();
+            #[cfg(feature = "test-smp-ipc")]
+            call.check_commit(ticket);
             Ok(None)
         }
         Phase::Arrived(_) => Err(Fallback::Handles),

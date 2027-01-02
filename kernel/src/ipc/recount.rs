@@ -72,16 +72,21 @@ impl Drop for Detached {
     }
 }
 
+/// A detached owner leaves within a few rounds, unless the caller holds one itself.
+const QUIET_TRIES: usize = 1 << 20;
+
 pub(crate) fn with_quiet<R>(
     visible: usize,
     mut work: impl FnMut(&mut crate::objects::ObjectArena, &mut crate::objects::ProcessHandles) -> R,
 ) -> R {
-    loop {
+    for _ in 0..QUIET_TRIES {
         let _admission = Recount::close();
         if let Some(result) = crate::objects::with_objects(|arena, kernel| {
             (DETACHED.load(Ordering::Acquire) == visible).then(|| work(arena, kernel))
         }) {
             return result;
         }
+        core::hint::spin_loop();
     }
+    panic!("a recount waits for detached work that nobody finishes");
 }

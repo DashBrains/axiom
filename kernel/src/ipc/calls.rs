@@ -215,10 +215,12 @@ struct Backing {
 impl Active {
     pub(crate) const BYTES: usize = size_of::<Backing>();
 
+    /// The charge comes before the call, so a refusal frees the reply buffer
+    /// before it gives its bytes back.
     pub(crate) fn allocate(
         end: &PairOwner,
-        (handle, place, call): (Handle, ThreadPlace, Call),
         charge: IpcCharge,
+        (handle, place, call): (Handle, ThreadPlace, Call),
     ) -> Result<Self, AxiomError> {
         let record = crate::memory::heap::allocate_layout(Layout::new::<Backing>())?.cast();
         // SAFETY: this uniquely owned allocation has Backing's layout.
@@ -339,7 +341,7 @@ impl Guard<'_> {
         assert_eq!(
             self.ticket(),
             ticket,
-            "reply delivery released Pair before commit"
+            "a call round released Pair before commit"
         );
     }
 
@@ -406,7 +408,7 @@ pub(crate) fn receive(pair: &mut LockedEnd<'_>, id: u16, phase: Phase) -> Option
     place
 }
 
-/// Revokes the binding of every call on the removed handle while OBJECTS
+/// Revokes the binding of every call on the removed handle while Process
 /// still protects the caller's table and the calls of its threads.
 pub(crate) fn revoke(pair: &mut LockedEnd<'_>, (local, handle): (&ProcessLocal, Handle)) {
     for active in local.active_calls() {
