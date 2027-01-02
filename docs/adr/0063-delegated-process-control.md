@@ -235,7 +235,7 @@ all of them before the next row.
 | `process_create` | One hold checks rows 1 to 11. Then the call makes the empty page tables and the tables on the heap without the lock. A second hold checks again, takes a place, two objects, and two handle slots, and writes the result. A failure gives everything back outside the hold. |
 | `process_install` | After copying the input, one hold checks up to 8 handles and all free slots, installs the whole batch, and writes the values. It wakes the threads that wait on a moved handle and removes that handle from their wait sets. |
 | `thread_create`, `thread_start` | One hold each. The hold of the first `thread_start` makes the process running, so an install comes before it or gets `Busy`. |
-| `process_end` | One hold stores the reason and marks at most 16 threads. It does not wait. |
+| `process_end` | One hold stores the reason and marks live threads in batches of 16. It does not wait. |
 | Map, protect, unmap | Groups of 512 pages, as today |
 
 ### A change in another address space
@@ -419,7 +419,7 @@ close of a changed file.
 | --- | --- | --- |
 | Processes that are not settled | 32 | Today the 32 threads imply it. A created process has no thread. The bound of 128 watchers for one object in ADR 0061 relies on it. |
 | Live registered roots | 128 | Starts at 32 slots and grows by doubling up to a temporary cap of 128 until jobs replace it (P7, ADR 0067). |
-| Threads | 32, and 16 in a process | As today |
+| Threads | 32 system-wide, and up to 256 in a process | Chunked in 16-member blocks up to 256 per process until jobs add quotas; 32 live stacks system-wide until IPC counters widen. |
 | Handles per table | 1,024 | ADR 0068 |
 | Shared object slots | 2,048 | ADR 0067 |
 | Ranges per address space | 1,024 | Temporary cap until jobs replace it; bounds linear scans and shifts in one kernel lock hold (G3, ADR 0067). |

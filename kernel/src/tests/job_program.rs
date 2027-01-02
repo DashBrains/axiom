@@ -115,16 +115,21 @@ impl JobProgram {
     #[cfg(feature = "test-futex")]
     pub(super) fn word_waiters(&self) -> usize {
         let id = process::object_id(self.program.handle()).expect("the process");
-        let live = objects::with_objects(|arena, _| process::live_threads(arena, id));
-        live.as_slice()
-            .iter()
-            .filter(|place| {
-                matches!(
-                    scheduler::state(place.index()),
-                    scheduler::ThreadState::Blocked(scheduler::Block::Word { .. })
-                )
-            })
-            .count()
+        let mut waiting = 0;
+        objects::with_objects(|arena, _| {
+            process::for_each_live_batch(arena, id, |places| {
+                waiting += places
+                    .iter()
+                    .filter(|place| {
+                        matches!(
+                            scheduler::state(place.index()),
+                            scheduler::ThreadState::Blocked(scheduler::Block::Word { .. })
+                        )
+                    })
+                    .count();
+            });
+        });
+        waiting
     }
 
     #[cfg(feature = "test-futex")]

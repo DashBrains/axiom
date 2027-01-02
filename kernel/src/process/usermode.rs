@@ -195,7 +195,7 @@ pub(super) fn kernel_stack_base(slot: usize) -> u64 {
 
 /// Top of user kernel stack `slot`.
 pub(crate) fn kernel_stack_top(slot: usize) -> u64 {
-    #[cfg(feature = "test-smp-ipc")]
+    #[cfg(any(feature = "test-smp-ipc", feature = "test-threads-negative"))]
     if slot >= test_stacks::BASE {
         return test_stacks::top(slot);
     }
@@ -224,14 +224,14 @@ pub(crate) fn allocate_kernel_stack(mode: AllocateMode) -> Result<AllocatedStack
         let mut pool = KERNEL_STACKS.lock();
         if pool.in_use + pool.taken >= KERNEL_STACK_SLOTS {
             drop(pool);
-            #[cfg(feature = "test-smp-ipc")]
+            #[cfg(any(feature = "test-smp-ipc", feature = "test-threads-negative"))]
             {
                 return test_stacks::allocate().map(|slot| AllocatedStack {
                     slot,
                     from_cache: false,
                 });
             }
-            #[cfg(not(feature = "test-smp-ipc"))]
+            #[cfg(not(any(feature = "test-smp-ipc", feature = "test-threads-negative")))]
             return Err(AxiomError::OutOfMemory);
         }
         if let Some(slot) = pool.pop_spare() {
@@ -273,7 +273,7 @@ pub(crate) fn allocate_kernel_stack(mode: AllocateMode) -> Result<AllocatedStack
 /// Returns a user kernel stack slot to the spare stacks.
 /// Caller must already have transferred the stack charge into `stack_cache`.
 pub(crate) fn release_kernel_stack(slot: usize) {
-    #[cfg(feature = "test-smp-ipc")]
+    #[cfg(any(feature = "test-smp-ipc", feature = "test-threads-negative"))]
     if slot >= test_stacks::BASE {
         test_stacks::free(slot);
         return;
@@ -438,10 +438,10 @@ pub(crate) fn kernel_stacks_in_use() -> u32 {
     u32::try_from(pool.in_use + pool.taken).unwrap_or(u32::MAX)
 }
 
-#[cfg(feature = "test-smp-ipc")]
+#[cfg(any(feature = "test-smp-ipc", feature = "test-threads-negative"))]
 pub(crate) use test_stacks::TestStackPool;
 
-#[cfg(feature = "test-smp-ipc")]
+#[cfg(any(feature = "test-smp-ipc", feature = "test-threads-negative"))]
 mod test_stacks {
     use alloc::{boxed::Box, vec::Vec};
     use core::mem::MaybeUninit;

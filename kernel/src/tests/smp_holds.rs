@@ -292,16 +292,12 @@ fn started_after_the_end(c: &mut Checks) {
     let args = p.start_args(new, &start);
 
     plan((Point::Hold, thread.slot, 0), move || {
-        let new = take_thread(id, slot);
+        let (index, new) = take_thread(id, slot);
         exit_beside(id, 0);
         let refused = with_objects(|arena, _| {
             let process = arena.get_mut(id).expect("a live process");
             let process = process.as_process_mut().expect("a process");
-            {
-                let mut owner = process.lock_handles();
-                let place = owner.local.threads.iter_mut().find(|place| place.is_none());
-                *place.expect("a free place") = Some(new);
-            }
+            process.lock_handles().local.put_member(index, new);
 
             let limits = process::thread_limits(arena, new).expect("the thread's limits");
             let entry = UserEntry::from_record(&start.encode(), limits).expect("a valid record");
@@ -320,31 +316,34 @@ fn started_after_the_end(c: &mut Checks) {
 }
 
 /// Takes the created thread in `slot` out of the list of the process `id`.
-fn take_thread(id: ObjectId, slot: usize) -> ObjectId {
+fn take_thread(id: ObjectId, slot: usize) -> (objects::MemberIndex, ObjectId) {
     with_objects(|arena, _| {
         let process = arena.get(id).expect("a live process");
-        let threads = process
-            .as_process()
-            .expect("a process")
-            .lock_handles()
-            .local
-            .threads;
-        let place = threads.iter().position(|thread| {
-            thread.is_some_and(|thread| {
-                let thread = arena.get(thread).expect("a live thread");
-                let thread = thread.as_thread().expect("a thread");
-                thread.slot == slot && thread.state == ThreadLife::Created
-            })
-        });
+        let owner = process.as_process().expect("a process").lock_handles();
+        let mut found = None;
+        for chunk in 0..owner.local.installed_chunks() {
+            for thread in owner.local.chunk_threads(chunk).into_iter().flatten() {
+                let record = arena
+                    .get(thread)
+                    .expect("a live thread")
+                    .as_thread()
+                    .expect("a thread");
+                if record.slot == slot && record.state == ThreadLife::Created {
+                    found = Some((record.member_index, thread));
+                }
+            }
+        }
+        drop(owner);
 
+        let (index, thread) = found.expect("a created thread");
         let process = arena.get_mut(id).expect("a live process");
         let process = process.as_process_mut().expect("a process");
-        let mut owner = process.lock_handles();
-        let place = owner
+        let taken = process
+            .lock_handles()
             .local
-            .threads
-            .get_mut(place.expect("a created thread"));
-        place.and_then(Option::take).expect("the thread")
+            .take_member((index, thread))
+            .expect("the thread");
+        (index, taken)
     })
 }
 

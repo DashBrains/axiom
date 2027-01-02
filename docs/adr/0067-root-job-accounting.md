@@ -26,7 +26,11 @@ The total counts each slot once, including while a draft holds it.
 
 The box charge follows the value through deferred destruction. The fault
 record and the thread's use of a stack, scheduler slot, and saved context
-end after the scheduler drops the last CPU claim.
+end after the scheduler drops the last CPU claim. A process starts with one
+16-member thread and call-cleanup chunk prepaid in its control record and
+allocates further 16-member chunks on demand up to 256 threads, charging each
+growth chunk to the process job and refunding growth chunks when the process is
+gone.
 
 Scheduler slots live in nonmoving 16-slot heap slabs (one slab installed at
 boot, growing up to the current 32-slot cap). The kernel reserves a slab's

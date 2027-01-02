@@ -63,8 +63,8 @@ pub(crate) const OBJECT_LIMIT: usize = ARENA_SLABS * SLAB_SLOTS;
 type ObjectSlab = Slab<Charged<Object>, SLAB_SLOTS>;
 
 /// Threads that a process has at once: created, live, and stopped until the
-/// reaper has taken them.
-pub(crate) const PROCESS_THREADS: usize = 16;
+/// reaper has taken them. Capped at 256 until per-job quotas replace it.
+pub(crate) const PROCESS_THREADS: usize = 256;
 /// The arena that owns every kernel object.
 pub(crate) struct ObjectArena {
     objects: Arena<Charged<Object>, ARENA_SLABS, SLAB_SLOTS>,
@@ -420,7 +420,11 @@ impl ObjectArena {
         match object {
             Object::Process(mut process) => {
                 let [record] = process.as_mut();
-                let handles = core::mem::take(&mut record.lock_handles().handles);
+                let handles = {
+                    let mut state = record.lock_handles();
+                    state.local.release_chunks(self);
+                    core::mem::take(&mut state.handles)
+                };
                 handles.discard(self);
                 assert_eq!(alloc::sync::Arc::strong_count(&record.control), 1);
                 process.free_in(self);
@@ -458,7 +462,10 @@ impl ObjectArena {
 }
 
 /// A process's handle table.
-pub(crate) use handles::{CallCleanup, HandleControl, HandleState, ProcessHandles, ProcessLocal};
+pub(crate) use handles::{
+    CallCleanup, HandleControl, HandleState, MEMBER_CHUNK, MemberIndex, ProcessHandles,
+    ProcessLocal,
+};
 
 /// An open-file description and the thread place that has its turn.
 pub(crate) struct File {
@@ -905,6 +912,8 @@ pub(crate) struct Thread {
     pub slot: usize,
     /// Its generational place in the scheduler, until it stops.
     pub place: ThreadPlace,
+    /// Its slot in the owning process's member table, checked against its id on each use.
+    pub member_index: MemberIndex,
     /// Its place in the fixed boot kernel stack pool, until it stops.
     pub stack_slot: usize,
     pub state: ThreadLife,

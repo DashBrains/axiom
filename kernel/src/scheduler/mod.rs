@@ -1714,40 +1714,66 @@ pub(crate) fn is_page_refused() -> bool {
 
 /// Tells the live thread at `place` to stop if its generation still matches.
 pub(crate) fn mark_place(place: ThreadPlace, end: ThreadEnd) {
-    if !place.is_user() {
+    mark_places(&[place], end);
+}
+
+/// Marks every live thread in `places` whose generation still matches, under one
+/// `SCHEDULER` hold.
+pub(crate) fn mark_places(places: &[ThreadPlace], end: ThreadEnd) {
+    if places.is_empty() {
         return;
     }
-    let index = place.index();
-    let Some(slot) = slot_ref(index) else {
-        return;
-    };
-    let (holder, wake) = {
+
+    let (mut nudges, mut any) = (0u64, 0usize);
+    #[cfg(feature = "smp-user-hooks")]
+    let mut placed = 0u64;
+    let wake = {
         let mut scheduler = SCHEDULER.lock();
-        let Some(entry) = scheduler.inner_for_place_mut(place) else {
-            return;
-        };
-        entry.mark.get_or_insert(end);
-        let state = entry.state;
-        slot.marks.fetch_or(IS_MARKED, Ordering::Release);
-        if matches!(
-            state,
-            ThreadState::Stopped(_) | ThreadState::Blocked(Block::CleanupTurn { .. })
-        ) {
-            return;
+        for &place in places {
+            let Some(slot) = place.is_user().then(|| slot_ref(place.index())).flatten() else {
+                continue;
+            };
+            let Some(entry) = scheduler.inner_for_place_mut(place) else {
+                continue;
+            };
+            entry.mark.get_or_insert(end);
+            let state = entry.state;
+            slot.marks.fetch_or(IS_MARKED, Ordering::Release);
+            if matches!(
+                state,
+                ThreadState::Stopped(_) | ThreadState::Blocked(Block::CleanupTurn { .. })
+            ) {
+                continue;
+            }
+            if let Some(cpu) = scheduler.claims.holder(place) {
+                nudges |= 1 << cpu.get();
+                continue;
+            }
+            if matches!(state, ThreadState::Blocked(_)) {
+                scheduler.push_back(QueueKind::Runnable, Scheduler::node_of(place));
+            }
+            #[cfg(feature = "smp-user-hooks")]
+            if let Some(cpu) = scheduler.inner(place.index()).and_then(|i| i.placement) {
+                placed |= 1 << cpu.get();
+                continue;
+            }
+            any += 1;
         }
-        let holder = scheduler.claims.holder(place);
-        if holder.is_none() && matches!(state, ThreadState::Blocked(_)) {
-            let node = Scheduler::node_of(place);
-            scheduler.push_back(QueueKind::Runnable, node);
-        }
-        let wake = idle::Wake::for_place(&scheduler, place);
-        (holder, wake)
+        idle::Wake::from_counts(
+            any,
+            #[cfg(feature = "smp-user-hooks")]
+            placed,
+        )
     };
 
-    match holder {
-        Some(cpu) => idle::nudge(cpu),
-        None => wake.send(),
+    while nudges != 0 {
+        let bit = nudges.trailing_zeros() as usize;
+        nudges &= nudges - 1;
+        if let Some(cpu) = CpuIndex::new(bit) {
+            idle::nudge(cpu);
+        }
     }
+    wake.send();
 }
 
 /// Marks the current occupant of `slot` (used by existing slot-indexed tests).
