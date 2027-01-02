@@ -266,7 +266,10 @@ fn caller_identity(_arena: &ObjectArena, caller: ObjectId) -> Result<CallerIdent
         feature = "test-msg-call",
         feature = "test-stop"
     ))]
-    return crate::process::caller_identity(_arena, (caller, ObjectId::from_raw(0)));
+    return crate::process::caller_identity(
+        _arena,
+        (caller, objects::MemberIndex::FIRST, ObjectId::from_raw(0)),
+    );
 
     #[cfg(not(any(
         feature = "test-futex",

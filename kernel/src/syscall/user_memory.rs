@@ -737,7 +737,14 @@ fn synthetic_controls(
     arena: &ObjectArena,
     caller: ObjectId,
 ) -> Result<(CallerIdentity, crate::objects::HandleControl), AxiomError> {
-    let identity = process::caller_identity(arena, (caller, ObjectId::from_raw(0)))?;
+    let identity = process::caller_identity(
+        arena,
+        (
+            caller,
+            crate::objects::MemberIndex::FIRST,
+            ObjectId::from_raw(0),
+        ),
+    )?;
     let control = alloc::sync::Arc::clone(&process::process_ref(arena, caller)?.control);
     Ok((identity, control))
 }
