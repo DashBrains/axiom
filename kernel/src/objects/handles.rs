@@ -419,6 +419,15 @@ impl ProcessHandles {
             .is_some_and(|entry| entry.matches(binding) && entry.borrower.is_none())
     }
 
+    pub(crate) fn lend_idle_reference(&mut self, binding: (Handle, ObjectId), thread: ObjectId) {
+        let entry = self
+            .prepared_slot(binding.0)
+            .as_mut()
+            .filter(|entry| entry.matches(binding) && entry.borrower.is_none())
+            .unwrap_or_else(|| panic!("the Process guard keeps the prepared reference idle"));
+        entry.borrower = Some(thread);
+    }
+
     /// Records a committed call's reference. A concurrent call on the same
     /// binding owns a fresh reference and leaves its predecessor's loan alone.
     pub(crate) fn lend_reference(

@@ -298,7 +298,7 @@ pub(crate) mod serial_input;
 ))]
 mod service_ipc;
 #[cfg(any(feature = "test-ipc", feature = "test-netd", feature = "test-services"))]
-pub(crate) use service_ipc::stop::after_call_commit;
+pub(crate) use service_ipc::stop::{after_call_commit, call_commit_needs_arena};
 #[cfg(feature = "test-services")]
 mod services;
 #[cfg(any(

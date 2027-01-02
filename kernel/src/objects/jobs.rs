@@ -308,8 +308,12 @@ impl<T, C> Charged<Box<[T; 1]>, C> {
 }
 
 impl<T> IpcRecord<T> {
-    pub(crate) fn allocate(value: T, charge: IpcCharge) -> Result<Self, AxiomError> {
-        let value = crate::ipc::calls::allocate_one(value)?;
+    pub(crate) fn allocate(
+        value: T,
+        charge: IpcCharge,
+        growth: crate::memory::heap::Growth,
+    ) -> Result<Self, AxiomError> {
+        let value = Box::write(growth.allocate_uninit()?, [value]);
         Ok(Self { value, charge })
     }
 }

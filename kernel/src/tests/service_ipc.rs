@@ -173,6 +173,13 @@ pub(crate) mod stop {
 
     static PENDING: Lock<Option<PendingEnd>> = Lock::new(LockName::Test, None);
 
+    pub(crate) fn call_commit_needs_arena(caller: ObjectId) -> bool {
+        PENDING
+            .lock()
+            .as_ref()
+            .is_some_and(|pending| pending.caller == caller)
+    }
+
     /// Ends the receiving service after this call queues its request.
     pub(in crate::tests) fn call(
         proxy: &mut Proxy,

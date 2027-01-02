@@ -13,6 +13,7 @@ use object_arena::ObjectId;
 
 use super::pair::{Control, Pair, Side};
 use super::{LockedEnd, PairOwner, Transfer, count_endpoints, endpoint_mut};
+use crate::memory::heap::Growth;
 use crate::objects::jobs::{IpcCharge, IpcRecord};
 use crate::objects::{HandleRef, HandleState, ObjectArena, ProcessLocal};
 use crate::scheduler::{ThreadPlace, WaitList, clock};
@@ -37,13 +38,17 @@ pub(crate) struct Entries {
 }
 
 impl Entries {
-    pub(crate) fn allocate(charge: IpcCharge) -> Result<IpcRecord<Self>, AxiomError> {
+    pub(crate) fn allocate(
+        charge: IpcCharge,
+        growth: Growth,
+    ) -> Result<IpcRecord<Self>, AxiomError> {
         IpcRecord::allocate(
             Self {
                 next: FIRST_ID,
                 occupied: [const { None }; MAX_CALLS],
             },
             charge,
+            growth,
         )
     }
 
@@ -219,10 +224,10 @@ impl Active {
     /// before it gives its bytes back.
     pub(crate) fn allocate(
         end: &PairOwner,
-        charge: IpcCharge,
+        (charge, growth): (IpcCharge, Growth),
         (handle, place, call): (Handle, ThreadPlace, Call),
     ) -> Result<Self, AxiomError> {
-        let record = crate::memory::heap::allocate_layout(Layout::new::<Backing>())?.cast();
+        let record = growth.allocate_layout(Layout::new::<Backing>())?.cast();
         // SAFETY: this uniquely owned allocation has Backing's layout.
         unsafe {
             record.write(Backing {

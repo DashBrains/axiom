@@ -367,6 +367,11 @@ fitting reply goes directly to that reservation and can arrive while
 the ordinary queue is full. A failure
 after the request is queued returns `OutcomeUnknown`.
 
+On a warm byte-only call with an idle prepared endpoint reference, Process
+and Space validate the request and Pair guards the commit. The kernel
+publishes the call, links its first wait, and wakes the server in that
+Pair hold. Other starts use the arena's global validation and commit.
+
 ABI 1.7 adds `thread_self`, `thread_create`, `thread_start`, `thread_exit`,
 `thread_wait`, and `thread_set_pointer`. A handle to a thread cannot be sent or
 granted. Several threads can call or wait at one endpoint, and each message or reply
