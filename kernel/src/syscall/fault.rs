@@ -33,7 +33,7 @@ pub(super) fn create(caller: ObjectId) -> Result<u64, AxiomError> {
         handles.check_room(1)?;
         arena.ensure_slots(1, |arena| handles.ensure(arena, 1))?;
 
-        let id = arena.insert(Object::FaultPort(Port::new(caller)))?;
+        let id = arena.insert_in(handles.job(), Object::FaultPort(Port::new(caller)))?;
         let access = Access::new(ObjectKind::FaultPort, PORT_RIGHTS);
         let handle = handles
             .insert(access, id)

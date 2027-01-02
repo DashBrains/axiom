@@ -1,13 +1,33 @@
-//! Observe the root job's allocations.
+//! Job tree, per-job accounting, and lock-free IPC counters (ADR 0048, ADR 0067, ADR 0072).
 
+use ::wait_set::Watchers;
 use abi::AxiomError;
+use abi::job::{JobInfo, JobLimits, POLICY_ALL, STATE_OPEN};
+use alloc::alloc::{AllocError, Allocator, AllocatorClone, Global, Layout};
 use alloc::boxed::Box;
+use alloc::sync::Arc;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use job_accounting::{Committed, JobStore, Request, Reserved, Totals, Usage};
 use object_arena::ObjectId;
 
-use super::{ObjectArena, with_objects};
+use super::{Object, ObjectArena, with_objects};
 use crate::ipc::PAYLOAD_LIMIT;
+use crate::memory::heap;
+use crate::scheduler::WaitList;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum JobId {
+    #[default]
+    Root,
+    #[cfg_attr(
+        not(feature = "test-jobs-root"),
+        expect(dead_code, reason = "until programs can be placed in jobs")
+    )]
+    Child(ObjectId),
+}
+
+pub(crate) const MAX_DEPTH: u8 = 8;
 
 // Use the existing payload allowance's cache line for the whole IPC batch.
 // Payloads occupy the low word. Call records are bounded by the kernel heap.
@@ -15,17 +35,74 @@ const PAYLOAD_MASK: usize = u32::MAX as usize;
 const _: () = assert!(PAYLOAD_LIMIT <= PAYLOAD_MASK / 2);
 static IPC_USAGE: AtomicUsize = AtomicUsize::new(0);
 
+/// Lock-free per-job IPC counter chain (ADR 0072). An `IpcCharge` holds an
+/// `Arc` so an in-flight payload between lock drop and syscall return can still
+/// refund live ancestors after its `Job` is gone. Transient uncharged chains
+/// are bounded by active in-flight payloads (`<= MAX_CPUS * 7 * 32 = 1,792` B,
+/// or one 224 B chain per preempted receiving thread), and 0 at recount.
+struct IpcNode {
+    usage: AtomicUsize,
+    parent: Option<IpcNodeArc>,
+}
+type IpcNodeArc = Arc<IpcNode, IpcNodeAllocator>;
+#[repr(C)]
+struct IpcNodeBacking {
+    counts: [AtomicUsize; 2],
+    value: IpcNode,
+}
+const IPC_NODE_BYTES: usize = size_of::<IpcNodeBacking>();
+
 #[derive(Clone, Copy)]
-pub(crate) struct IpcPayer;
+struct IpcNodeAllocator;
+// SAFETY: every clone uses Global with the same checked IpcNodeBacking layout.
+unsafe impl AllocatorClone for IpcNodeAllocator {}
+// SAFETY: allocation and deallocation use Global with identical layouts.
+unsafe impl Allocator for IpcNodeAllocator {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        assert_eq!(layout, Layout::new::<IpcNodeBacking>(), "ipc node charge");
+        heap::provision(layout.size(), || Global.allocate(layout))
+    }
+    unsafe fn deallocate(&self, pointer: NonNull<u8>, layout: Layout) {
+        // SAFETY: the block came from Global with this exact layout.
+        unsafe { Global.deallocate(pointer, layout) };
+    }
+}
+
+fn walk_ipc(mut current: Option<&IpcNode>, mut step: impl FnMut(&AtomicUsize)) {
+    while let Some(node) = current {
+        step(&node.usage);
+        current = node.parent.as_deref();
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct IpcPayer(Option<IpcNodeArc>);
 
 impl IpcPayer {
+    pub(crate) const ROOT: Self = Self(None);
+
     /// Resolves the job of the endpoint or calling thread that owns the backing.
-    pub(crate) const fn of(_arena: &ObjectArena, _owner: ObjectId) -> Self {
-        Self
+    pub(crate) fn of(arena: &ObjectArena, owner: ObjectId) -> Self {
+        arena.ipc_payer(arena.owner_job(owner))
     }
 
-    const fn counter(self) -> &'static AtomicUsize {
-        &IPC_USAGE
+    #[cfg_attr(
+        not(any(feature = "job-recount", feature = "test-jobs-root")),
+        expect(dead_code, reason = "until job system calls land")
+    )]
+    fn usage(&self) -> IpcUsage {
+        self.0.as_deref().map_or(IpcUsage::default(), |n| {
+            IpcUsage::decode(n.usage.load(Ordering::Relaxed))
+        })
+    }
+}
+
+impl Drop for IpcPayer {
+    fn drop(&mut self) {
+        let mut current = self.0.take();
+        while let Some(arc) = current {
+            current = Arc::into_inner(arc).and_then(|mut node| node.parent.take());
+        }
     }
 }
 
@@ -53,6 +130,13 @@ impl IpcUsage {
     const fn encode(self) -> usize {
         (self.records << u32::BITS) | self.payload
     }
+
+    const fn decode(amount: usize) -> Self {
+        Self {
+            payload: amount & PAYLOAD_MASK,
+            records: amount >> u32::BITS,
+        }
+    }
 }
 
 /// Owns one part of a committed IPC reservation.
@@ -63,7 +147,7 @@ pub(crate) struct IpcCharge {
 
 impl IpcCharge {
     pub(crate) const EMPTY: Self = Self {
-        payer: IpcPayer,
+        payer: IpcPayer::ROOT,
         amount: 0,
     };
 
@@ -91,9 +175,14 @@ impl IpcCharge {
                 .map_err(|_| AxiomError::OutOfMemory)?;
         }
 
-        Ok(requests.map(|(payer, usage)| Self {
-            payer,
-            amount: usage.encode(),
+        Ok(requests.map(|(payer, usage)| {
+            let amount = usage.encode();
+            if amount != 0 {
+                walk_ipc(payer.0.as_deref(), |u| {
+                    u.fetch_add(amount, Ordering::Relaxed);
+                });
+            }
+            Self { payer, amount }
         }))
     }
 
@@ -105,9 +194,11 @@ impl IpcCharge {
 impl Drop for IpcCharge {
     fn drop(&mut self) {
         if self.amount != 0 {
-            self.payer
-                .counter()
-                .fetch_sub(self.amount, Ordering::Relaxed);
+            let amount = self.amount;
+            IPC_USAGE.fetch_sub(amount, Ordering::Relaxed);
+            walk_ipc(self.payer.0.as_deref(), |u| {
+                u.fetch_sub(amount, Ordering::Relaxed);
+            });
         }
     }
 }
@@ -121,49 +212,100 @@ impl Drop for IpcCharge {
     feature = "test-smp-stress"
 ))]
 pub(crate) fn ipc_usage() -> IpcUsage {
-    let amount = IPC_USAGE.load(Ordering::Relaxed);
-    IpcUsage {
-        payload: amount & PAYLOAD_MASK,
-        records: amount >> u32::BITS,
+    IpcUsage::decode(IPC_USAGE.load(Ordering::Relaxed))
+}
+
+/// A child job stored in the object arena (depth 2..=8).
+pub(crate) struct Job {
+    pub(crate) parent: JobId,
+    pub(crate) depth: u8,
+    pub(crate) policy: u32,
+    #[expect(dead_code, reason = "until job system calls expose labels")]
+    pub(crate) label: u64,
+    pub(crate) limits: JobLimits,
+    pub(crate) totals: Totals,
+    pub(crate) own_bytes: usize,
+    pub(crate) processes: u32,
+    pub(crate) child_jobs: u32,
+    pub(crate) waiters: WaitList,
+    pub(crate) watchers: Watchers,
+    ipc: IpcPayer,
+}
+
+pub(crate) const JOB_BYTES: usize = size_of::<Job>() + IPC_NODE_BYTES;
+
+impl Job {
+    const fn is_active(&self) -> bool {
+        self.processes != 0 || self.child_jobs != 0 || self.own_bytes != 0
     }
 }
 
-/// The sole job is installed with the boot arena. Its payer has one value.
-pub(super) struct Root(Totals);
+/// Inline root job on `ObjectArena` for a zero-lookup depth-1 fast path.
+pub(super) struct Root {
+    pub(super) totals: Totals,
+    pub(super) processes: u32,
+    pub(super) child_jobs: u32,
+}
 
 impl JobStore for Root {
-    type Id = ();
+    type Id = JobId;
 
-    fn parent(&self, (): ()) -> Option<Option<()>> {
-        Some(None)
+    fn parent(&self, job: JobId) -> Option<Option<JobId>> {
+        (job == JobId::Root).then_some(None)
     }
 
-    fn totals(&mut self, (): ()) -> Option<&mut Totals> {
-        Some(&mut self.0)
+    fn totals(&mut self, job: JobId) -> Option<&mut Totals> {
+        (job == JobId::Root).then_some(&mut self.totals)
     }
 }
 
-pub(crate) type Charge = Committed<()>;
+impl JobStore for ObjectArena {
+    type Id = JobId;
+
+    fn parent(&self, job: JobId) -> Option<Option<JobId>> {
+        match job {
+            JobId::Root => Some(None),
+            JobId::Child(id) => {
+                let Object::Job(entry) = self.get(id).ok()? else {
+                    return None;
+                };
+                let [job] = entry.as_ref();
+                Some(Some(job.parent))
+            }
+        }
+    }
+
+    fn totals(&mut self, job: JobId) -> Option<&mut Totals> {
+        match job {
+            JobId::Root => Some(&mut self.job.totals),
+            JobId::Child(id) => {
+                let Object::Job(entry) = self.get_mut(id).ok()? else {
+                    return None;
+                };
+                let [job] = entry.as_mut();
+                Some(&mut job.totals)
+            }
+        }
+    }
+}
+
+pub(crate) type Charge = Committed<JobId>;
 
 #[must_use = "prepare or cancel the charge"]
 #[derive(Debug)]
-pub(crate) struct Reservation(Reserved<(), 1>);
+pub(crate) struct Reservation(Reserved<JobId, 1>);
 
 impl Root {
     pub(super) const fn new() -> Self {
-        Self(Totals::EMPTY)
+        Self {
+            totals: Totals::EMPTY,
+            processes: 0,
+            child_jobs: 0,
+        }
     }
 
     pub(super) fn reserve(&mut self, bytes: usize) -> Reservation {
-        self.reserve_usage(Usage::memory(bytes))
-    }
-
-    pub(super) fn reserve_pinned(&mut self, bytes: usize) -> Reservation {
-        self.reserve_usage(Usage::pinned(bytes))
-    }
-
-    fn reserve_usage(&mut self, usage: Usage) -> Reservation {
-        let request = Request::new((), usage);
+        let request = Request::new(JobId::Root, Usage::memory(bytes));
         Reservation(
             request
                 .reserve(self)
@@ -174,14 +316,6 @@ impl Root {
     pub(super) fn commit(&mut self, reserved: Reservation) -> Charge {
         let [charge] = reserved.0.commit(self);
         charge
-    }
-
-    pub(super) fn cancel(&mut self, reserved: Reservation) {
-        reserved.0.cancel(self);
-    }
-
-    pub(super) fn give_back(&mut self, charge: Charge) {
-        charge.give_back(self);
     }
 }
 
@@ -208,11 +342,17 @@ impl Reservation {
     }
 
     pub(crate) fn cancel_part_in(&mut self, arena: &mut ObjectArena, bytes: usize) {
-        self.0.cancel_part(Usage::memory(bytes), &mut arena.job);
+        let (payer, usage) = (self.0.payer(), Usage::memory(bytes));
+        self.0.cancel_part(usage, arena);
+        arena.update_own_bytes(payer, |n| n - bytes);
     }
 
-    pub(super) fn commit_part(&mut self, bytes: usize, job: &mut Root) -> Charge {
-        self.0.commit_part(Usage::memory(bytes), job)
+    pub(crate) fn payer(&self) -> JobId {
+        self.0.payer()
+    }
+
+    pub(super) fn commit_part(&mut self, bytes: usize, arena: &mut ObjectArena) -> Charge {
+        self.0.commit_part(Usage::memory(bytes), arena)
     }
 
     pub(crate) fn finish(self, refused_bytes: usize) {
@@ -233,7 +373,9 @@ impl Reservation {
     }
 
     pub(crate) fn cancel_in(self, arena: &mut ObjectArena) {
-        arena.job.cancel(self);
+        let (payer, bytes) = (self.0.payer(), usage_bytes(self.0.usage()));
+        self.0.cancel(arena);
+        arena.update_own_bytes(payer, |n| n - bytes);
     }
 }
 
@@ -256,7 +398,7 @@ impl<T> Staged<T> {
     pub(crate) fn commit(self, arena: &mut ObjectArena) -> Charged<T> {
         Charged {
             value: self.value,
-            charge: arena.job.commit(self.reserved),
+            charge: arena.commit_charge(self.reserved),
         }
     }
 
@@ -267,7 +409,7 @@ impl<T> Staged<T> {
 
     pub(crate) fn discard_in(self, arena: &mut ObjectArena) {
         drop(self.value);
-        arena.job.cancel(self.reserved);
+        self.reserved.cancel_in(arena);
     }
 }
 
@@ -311,7 +453,7 @@ impl<T> IpcRecord<T> {
     pub(crate) fn allocate(
         value: T,
         charge: IpcCharge,
-        growth: crate::memory::heap::Growth,
+        growth: heap::Growth,
     ) -> Result<Self, AxiomError> {
         let value = Box::write(growth.allocate_uninit()?, [value]);
         Ok(Self { value, charge })
@@ -350,13 +492,107 @@ impl<T, C> core::ops::DerefMut for Charged<Box<[T; 1]>, C> {
     }
 }
 
+const fn usage_bytes(usage: Usage) -> usize {
+    usage.memory + usage.pinned
+}
+
+pub(super) fn finish_released(arena: &mut ObjectArena, mut job: Record<Job>) {
+    for _ in 0..=MAX_DEPTH {
+        let parent = {
+            let [r] = job.as_ref();
+            assert!(
+                !r.is_active() && r.waiters.is_empty() && r.watchers.is_empty(),
+                "live job destroyed"
+            );
+            r.parent
+        };
+        job.free_in(arena);
+        let next = match parent {
+            JobId::Root => {
+                arena.job.child_jobs -= 1;
+                None
+            }
+            JobId::Child(pid) => {
+                let entry = arena.job_mut(pid);
+                entry.child_jobs -= 1;
+                (!entry.is_active()).then_some(pid)
+            }
+        };
+        let Some(id) = next else { return };
+        match arena.release(id) {
+            Ok(Some(Object::Job(parent_job))) => job = parent_job,
+            Ok(None) => return,
+            Ok(Some(_)) | Err(_) => panic!("cascading job vanished"),
+        }
+    }
+    panic!("job cascade exceeded MAX_DEPTH");
+}
+
 impl ObjectArena {
-    pub(crate) fn reserve_charge(&mut self, bytes: usize) -> Reservation {
-        self.job.reserve(bytes)
+    fn job_mut(&mut self, id: ObjectId) -> &mut Job {
+        let Ok(Object::Job(entry)) = self.get_mut(id) else {
+            panic!("missing job")
+        };
+        let [job] = entry.as_mut();
+        job
     }
 
-    pub(crate) fn reserve_pinned(&mut self, bytes: usize) -> Reservation {
-        self.job.reserve_pinned(bytes)
+    fn update_own_bytes(&mut self, job: JobId, edit: impl FnOnce(usize) -> usize) {
+        let JobId::Child(id) = job else { return };
+        let (was_active, now_active) = {
+            let entry = self.job_mut(id);
+            let before = entry.is_active();
+            entry.own_bytes = edit(entry.own_bytes);
+            (before, entry.is_active())
+        };
+        if !was_active && now_active {
+            self.retain(id)
+                .unwrap_or_else(|_| panic!("active job self-retain failed"));
+        } else if was_active && !now_active {
+            match self.release(id) {
+                Ok(Some(Object::Job(released))) => finish_released(self, released),
+                Ok(None) => {}
+                Ok(Some(_)) | Err(_) => panic!("inactive job vanished"),
+            }
+        }
+    }
+
+    pub(crate) fn adjust_processes(&mut self, mut job: JobId, delta: i32) {
+        loop {
+            let (procs, next) = match job {
+                JobId::Root => (&mut self.job.processes, None),
+                JobId::Child(id) => {
+                    let e = self.job_mut(id);
+                    debug_assert!(e.is_active(), "process count on inactive job");
+                    (&mut e.processes, Some(e.parent))
+                }
+            };
+            *procs = procs
+                .checked_add_signed(delta)
+                .unwrap_or_else(|| panic!("job process count underflow"));
+            let Some(parent) = next else { return };
+            job = parent;
+        }
+    }
+
+    fn reserve_usage_in(&mut self, job: JobId, usage: Usage) -> Reservation {
+        let reserved = Request::new(job, usage)
+            .reserve(self)
+            .unwrap_or_else(|| panic!("bounded job usage overflowed"));
+        self.update_own_bytes(job, |n| n + usage_bytes(usage));
+        Reservation(reserved)
+    }
+
+    pub(crate) fn reserve_charge(&mut self, bytes: usize) -> Reservation {
+        self.reserve_charge_in(JobId::Root, bytes)
+    }
+
+    pub(crate) fn reserve_charge_in(&mut self, job: JobId, bytes: usize) -> Reservation {
+        self.reserve_usage_in(job, Usage::memory(bytes))
+    }
+
+    pub(crate) fn reserve_pinned_in(&mut self, job: JobId, bytes: usize) -> Reservation {
+        self.reserve_usage_in(job, Usage::pinned(bytes))
     }
 
     /// Reserves before acquiring backing. The resulting charge stays with the
@@ -366,11 +602,19 @@ impl ObjectArena {
         bytes: usize,
         allocate: impl FnOnce() -> Result<T, E>,
     ) -> Result<Staged<T>, E> {
-        let reserved = self.job.reserve(bytes);
+        self.stage_in((JobId::Root, bytes), allocate)
+    }
+
+    pub(crate) fn stage_in<T, E>(
+        &mut self,
+        (job, bytes): (JobId, usize),
+        allocate: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Staged<T>, E> {
+        let reserved = self.reserve_charge_in(job, bytes);
         match allocate() {
             Ok(value) => Ok(Staged { value, reserved }),
             Err(error) => {
-                self.job.cancel(reserved);
+                reserved.cancel_in(self);
                 Err(error)
             }
         }
@@ -378,22 +622,165 @@ impl ObjectArena {
 
     pub(crate) fn allocate_record<T>(
         &mut self,
+        job: JobId,
         allocate: impl FnOnce() -> Result<Box<[T; 1]>, AxiomError>,
     ) -> Result<Record<T>, AxiomError> {
-        let staged = self.stage(size_of::<T>(), allocate)?;
+        let staged = self.stage_in((job, size_of::<T>()), allocate)?;
         Ok(staged.commit(self))
     }
 
     pub(crate) fn commit_charge(&mut self, reservation: Reservation) -> Charge {
-        self.job.commit(reservation)
+        let [charge] = reservation.0.commit(self);
+        charge
     }
 
     pub(crate) fn refund_part(&mut self, charge: &mut Charge, bytes: usize) {
-        charge.give_back_part(Usage::memory(bytes), &mut self.job);
+        let payer = charge.payer();
+        charge.give_back_part(Usage::memory(bytes), self);
+        self.update_own_bytes(payer, |n| n - bytes);
     }
 
     pub(crate) fn give_back(&mut self, charge: Charge) {
-        self.job.give_back(charge);
+        let (payer, bytes) = (charge.payer(), usage_bytes(charge.usage()));
+        charge.give_back(self);
+        self.update_own_bytes(payer, |n| n - bytes);
+    }
+}
+
+#[cfg_attr(
+    not(feature = "test-jobs-root"),
+    expect(dead_code, reason = "until job system calls land")
+)]
+impl ObjectArena {
+    /// Creates a child job under `parent`, charging its slot and record to `parent` (ADR 0048).
+    pub(crate) fn create_job(
+        &mut self,
+        parent: JobId,
+        (limits, policy): (JobLimits, u32),
+    ) -> Result<ObjectId, AxiomError> {
+        let (depth, parent_policy, parent_ipc) = match parent {
+            JobId::Root => (1_u8, POLICY_ALL, None),
+            JobId::Child(id) => match self.get(id) {
+                Ok(Object::Job(entry)) => {
+                    let [j] = entry.as_ref();
+                    (j.depth, j.policy, j.ipc.0.clone())
+                }
+                Ok(_) => return Err(AxiomError::WrongKind),
+                Err(_) => return Err(AxiomError::InvalidHandle),
+            },
+        };
+        if policy & !POLICY_ALL != 0
+            || !(1..=10_000).contains(&limits.cpu_weight)
+            || limits.cpu_limit == 0
+            || !(1..=4).contains(&limits.highest_class)
+        {
+            return Err(AxiomError::InvalidArgument);
+        }
+        if policy & !parent_policy != 0 {
+            return Err(AxiomError::AccessDenied);
+        }
+        if depth >= MAX_DEPTH || limits != JobLimits::UNLIMITED {
+            return Err(AxiomError::Unsupported);
+        }
+        let label = crate::process::new_label()?;
+
+        let record = self.ensure_slots(1, |arena| {
+            let reserved = arena.reserve_charge_in(parent, JOB_BYTES);
+            let value = (|| {
+                let ipc = Arc::try_new_in(
+                    IpcNode {
+                        usage: AtomicUsize::new(0),
+                        parent: parent_ipc.clone(),
+                    },
+                    IpcNodeAllocator,
+                )
+                .map_err(|_| AxiomError::OutOfMemory)?;
+                let job = Job {
+                    parent,
+                    depth: depth + 1,
+                    policy,
+                    label,
+                    limits,
+                    totals: Totals::EMPTY,
+                    own_bytes: 0,
+                    processes: 0,
+                    child_jobs: 0,
+                    waiters: WaitList::EMPTY,
+                    watchers: Watchers::EMPTY,
+                    ipc: IpcPayer(Some(ipc)),
+                };
+                heap::allocate_uninit()
+                    .map(|slot| Box::write(slot, [job]))
+                    .map_err(|_| AxiomError::OutOfMemory)
+            })();
+            match value {
+                Ok(value) => Ok(Charged {
+                    value,
+                    charge: arena.commit_charge(reserved),
+                }),
+                Err(error) => {
+                    reserved.cancel_in(arena);
+                    Err(error)
+                }
+            }
+        })?;
+        let slot = self.reserve_installed_in(parent);
+        let id = self.fill_reserved(slot, Object::Job(record));
+        match parent {
+            JobId::Root => self.job.child_jobs += 1,
+            JobId::Child(pid) => self.job_mut(pid).child_jobs += 1,
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn job_info(&self, job: JobId) -> Result<JobInfo, AxiomError> {
+        let (limits, committed, ipc, policy, processes) = match job {
+            JobId::Root => (
+                JobLimits::UNLIMITED,
+                self.job.totals.committed,
+                IpcUsage::decode(IPC_USAGE.load(Ordering::Relaxed)),
+                POLICY_ALL,
+                self.job.processes,
+            ),
+            JobId::Child(id) => {
+                let Ok(Object::Job(entry)) = self.get(id) else {
+                    return Err(AxiomError::WrongKind);
+                };
+                let [j] = entry.as_ref();
+                (
+                    j.limits,
+                    j.totals.committed,
+                    j.ipc.usage(),
+                    j.policy,
+                    j.processes,
+                )
+            }
+        };
+        Ok(JobInfo {
+            limits,
+            memory: committed.memory.saturating_add(ipc.payload + ipc.records) as u64,
+            pinned: committed.pinned as u64,
+            cpu_time_ns: 0,
+            state: STATE_OPEN,
+            policy,
+            processes,
+            reserved: 0,
+        })
+    }
+}
+
+impl ObjectArena {
+    pub(crate) fn ipc_payer(&self, job: JobId) -> IpcPayer {
+        match job {
+            JobId::Root => IpcPayer::ROOT,
+            JobId::Child(id) => {
+                let Ok(Object::Job(entry)) = self.get(id) else {
+                    panic!("missing job")
+                };
+                let [job] = entry.as_ref();
+                job.ipc.clone()
+            }
+        }
     }
 }
 
@@ -411,6 +798,7 @@ pub(crate) struct PrivateBacking<'a> {
     pub(crate) detached_wait_set_bytes: usize,
     pub(crate) source_bytes: usize,
     pub(crate) draft: Option<&'a crate::memory::Pages>,
+    pub(crate) extra_charges: &'a [(JobId, Totals, IpcUsage)],
 }
 
 /// Rebuilds the totals while the fixture holds detached backing at a known state.
@@ -464,17 +852,31 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
         let mut resident_roots = 0;
         let mut page_frames = 0;
         let mut stacks = 0;
-        for (_, object) in arena.iter() {
-            let backing = match object {
+        let mut root_procs = 0u32;
+        let mut child_tables = 0u64;
+        let mut child_entries = alloc::vec::Vec::new();
+        for (_, entry) in arena.objects.iter() {
+            let payer = entry.charge.payer();
+            if matches!(entry.value, Object::Job(_)) {
+                continue;
+            }
+            let mut entry_ipc = IpcUsage::default();
+            let mut live_proc = 0u32;
+            let backing = match &entry.value {
                 Object::Process(process) => {
                     let [record] = process.as_ref();
+                    assert_eq!(record.job, payer, "process job differs from slot payer");
+                    live_proc = u32::from(matches!(
+                        record.state,
+                        super::ProcessState::Ready | super::ProcessState::Running
+                    ));
                     let state = record.lock_handles();
                     state.handles.recount_prepared(arena);
                     state.local.recount_members(arena);
                     for call in state.local.active_calls() {
                         let (records, payload) = call.usage();
-                        ipc.records += records;
-                        ipc.payload += payload;
+                        entry_ipc.records += records;
+                        entry_ipc.payload += payload;
                     }
                     size_of_val(process.as_ref()) + state.backing_bytes()
                 }
@@ -501,9 +903,23 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                     record.backing_bytes()
                 }
                 Object::AddressSpace(space) => {
-                    let state = space.lock();
-                    resident_roots += usize::from(state.resident_root().is_some());
-                    space.backing_bytes() + state.mappings().backing_bytes()
+                    let (resident, mut bytes) = {
+                        let state = space.lock();
+                        (
+                            state.resident_root(),
+                            space.backing_bytes() + state.mappings().backing_bytes(),
+                        )
+                    };
+                    if let Some(root) = resident {
+                        resident_roots += 1;
+                        if payer != JobId::Root {
+                            let t = memory::user_table_count(root)
+                                .unwrap_or_else(|| panic!("live space missing from root registry"));
+                            child_tables += t;
+                            bytes += memory::to_usize(t) * memory::frame::FRAME_BYTES;
+                        }
+                    }
+                    bytes
                 }
                 Object::Memory(memory) => memory.pages().map_or(0, |pages| {
                     let (frames, list) = pages.backing();
@@ -511,12 +927,11 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                     list + memory::to_usize(frames) * memory::frame::FRAME_BYTES
                 }),
                 Object::Channel(endpoint) => {
-                    let usage = endpoint.ipc_usage();
-                    ipc.payload += usage.payload;
-                    ipc.records += usage.records;
+                    entry_ipc = endpoint.ipc_usage();
                     endpoint.backing_bytes()
                 }
-                Object::Console
+                Object::Job(_)
+                | Object::Console
                 | Object::KernelTask
                 | Object::Heap
                 | Object::File(_)
@@ -528,9 +943,17 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                 | Object::Interrupt(_)
                 | Object::FaultPort(_) => 0,
             };
-            committed = committed
-                .checked_add(Usage::memory(ObjectArena::SLOT_BYTES + backing))
-                .unwrap_or_else(|| panic!("live resource sizes fit"));
+            let bytes = ObjectArena::SLOT_BYTES + backing;
+            if payer == JobId::Root {
+                committed = committed
+                    .checked_add(Usage::memory(bytes))
+                    .unwrap_or_else(|| panic!("live resource sizes fit"));
+                ipc.payload += entry_ipc.payload;
+                ipc.records += entry_ipc.records;
+                root_procs += live_proc;
+            } else {
+                child_entries.push((payer, Usage::memory(bytes), entry_ipc, live_proc));
+            }
         }
 
         let (draft_frames, draft_promised, draft_bytes) =
@@ -589,7 +1012,14 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
         );
 
         super::wait_set::recount_closed(arena);
-        let pinned_bytes = crate::devices::registry::recount_devices(arena);
+        let mut pinned_bytes = 0usize;
+        crate::devices::registry::recount_devices(arena, |job, bytes| {
+            if job == JobId::Root {
+                pinned_bytes += bytes;
+            } else {
+                child_entries.push((job, Usage::pinned(bytes), IpcUsage::default(), 0));
+            }
+        });
 
         let root_backing = memory::root_registry_bytes();
         assert_eq!(
@@ -601,10 +1031,17 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             "the root registry charge differs from its backing",
         );
         let root_bytes = root_backing
-            + (memory::to_usize(tables) - private.staged_roots) * memory::frame::FRAME_BYTES;
-        let (detached_queue_bytes, detached_payload) = arena.queue_recount.detached_bytes();
-        ipc.payload += detached_payload;
-        assert_eq!(ipc_usage(), ipc, "IPC charge differs from live backing");
+            + (memory::to_usize(tables - child_tables) - private.staged_roots)
+                * memory::frame::FRAME_BYTES;
+        let mut detached_queue_bytes = 0;
+        arena.queue_recount.detached(|job, fixed, payload| {
+            if job == JobId::Root {
+                detached_queue_bytes += fixed;
+                ipc.payload += payload;
+            } else {
+                child_entries.push((job, Usage::memory(fixed), IpcUsage::payload(payload), 0));
+            }
+        });
         let committed = committed
             .checked_add(Usage {
                 memory: root_bytes
@@ -623,19 +1060,182 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                 + memory::to_usize(private.pending_tables) * memory::frame::FRAME_BYTES
                 + arena.objects.reserved_slots() * ObjectArena::SLOT_BYTES,
         );
-        let expected = Totals {
-            reserved,
+        recount_job_tree(
+            arena,
+            (
+                Totals {
+                    reserved,
+                    committed,
+                },
+                ipc,
+                root_procs,
+            ),
+            (&child_entries, private.extra_charges),
+        )
+    })
+}
+
+#[cfg(feature = "job-recount")]
+type ChildEntry = (JobId, Usage, IpcUsage, u32);
+
+#[cfg(feature = "job-recount")]
+fn recount_job_tree(
+    arena: &ObjectArena,
+    (root_own, root_ipc, root_procs): (Totals, IpcUsage, u32),
+    (children, extra): (&[ChildEntry], &[(JobId, Totals, IpcUsage)]),
+) -> Totals {
+    use alloc::vec::Vec;
+
+    if arena.job.child_jobs == 0 && children.is_empty() && extra.is_empty() {
+        assert!(
+            arena.iter().all(|(_, o)| !matches!(o, Object::Job(_))),
+            "uncounted child job in arena"
+        );
+        assert_eq!(
+            (arena.job.totals, ipc_usage(), 0, arena.job.processes),
+            (root_own, root_ipc, 0, root_procs)
+        );
+        let committed = root_own
+            .committed
+            .checked_add(Usage::memory(root_ipc.payload + root_ipc.records))
+            .unwrap_or_else(|| panic!("fits"));
+        return Totals {
+            reserved: root_own.reserved,
             committed,
         };
-        assert_eq!(
-            arena.job.0, expected,
-            "root charge differs from the live recount"
-        );
-        Totals {
-            reserved,
-            committed: committed
-                .checked_add(Usage::memory(ipc.payload + ipc.records))
-                .unwrap_or_else(|| panic!("combined root usage fits")),
+    }
+
+    #[derive(Default)]
+    struct Row {
+        id: JobId,
+        parent: Option<JobId>,
+        depth: u8,
+        own_bytes: usize,
+        totals: Totals,
+        ipc: IpcUsage,
+        children: u32,
+        processes: u32,
+    }
+    impl Row {
+        fn add(&mut self, t: Totals, (i, p): (IpcUsage, u32)) {
+            let add_u = |a: Usage, b: Usage| a.checked_add(b).unwrap_or_else(|| panic!("fits"));
+            self.totals = Totals {
+                reserved: add_u(self.totals.reserved, t.reserved),
+                committed: add_u(self.totals.committed, t.committed),
+            };
+            self.ipc.payload += i.payload;
+            self.ipc.records += i.records;
+            self.processes += p;
         }
-    })
+    }
+    fn find(rows: &mut [Row], job: JobId) -> &mut Row {
+        rows.iter_mut()
+            .find(|r| r.id == job)
+            .unwrap_or_else(|| panic!("recount missing {job:?}"))
+    }
+
+    let mut rows = Vec::from([Row {
+        depth: 1,
+        totals: root_own,
+        ipc: root_ipc,
+        processes: root_procs,
+        ..Row::default()
+    }]);
+    for (id, obj) in arena.iter() {
+        if let Object::Job(j) = obj {
+            let [j] = j.as_ref();
+            rows.push(Row {
+                id: JobId::Child(id),
+                parent: Some(j.parent),
+                depth: j.depth,
+                ..Row::default()
+            });
+        }
+    }
+    let job_cost = ObjectArena::SLOT_BYTES + JOB_BYTES;
+    for i in 1..rows.len() {
+        if let Some(pid) = rows.get(i).and_then(|r| r.parent) {
+            let p = find(&mut rows, pid);
+            p.children += 1;
+            p.own_bytes += job_cost;
+            p.add(
+                Totals {
+                    reserved: Usage::memory(0),
+                    committed: Usage::memory(job_cost),
+                },
+                (IpcUsage::default(), 0),
+            );
+        }
+    }
+    let credit = |rows: &mut [Row], job, t: Totals, ip| {
+        let r = find(rows, job);
+        r.own_bytes += usage_bytes(t.reserved) + usage_bytes(t.committed);
+        r.add(t, ip);
+    };
+    let zero = Usage::memory(0);
+    for &(job, committed, i, procs) in children {
+        credit(
+            &mut rows,
+            job,
+            Totals {
+                reserved: zero,
+                committed,
+            },
+            (i, procs),
+        );
+    }
+    for &(job, t, i) in extra {
+        credit(&mut rows, job, t, (i, 0));
+    }
+    rows.sort_unstable_by_key(|a| core::cmp::Reverse(a.depth));
+    for i in 0..rows.len() {
+        if let Some((pid, t, ipc, procs)) = rows
+            .get(i)
+            .and_then(|r| Some((r.parent?, r.totals, r.ipc, r.processes)))
+        {
+            find(&mut rows, pid).add(t, (ipc, procs));
+        }
+    }
+    let mut root = Totals::EMPTY;
+    for r in &rows {
+        match r.id {
+            JobId::Root => {
+                assert_eq!(
+                    (
+                        arena.job.totals,
+                        ipc_usage(),
+                        arena.job.child_jobs,
+                        arena.job.processes
+                    ),
+                    (r.totals, r.ipc, r.children, r.processes)
+                );
+                let committed = r
+                    .totals
+                    .committed
+                    .checked_add(Usage::memory(r.ipc.payload + r.ipc.records))
+                    .unwrap_or_else(|| panic!("fits"));
+                root = Totals {
+                    reserved: r.totals.reserved,
+                    committed,
+                };
+            }
+            JobId::Child(cid) => {
+                let Ok(Object::Job(entry)) = arena.get(cid) else {
+                    panic!("job missing")
+                };
+                let [e] = entry.as_ref();
+                assert_eq!(
+                    (
+                        e.own_bytes,
+                        e.totals,
+                        e.ipc.usage(),
+                        e.child_jobs,
+                        e.processes
+                    ),
+                    (r.own_bytes, r.totals, r.ipc, r.children, r.processes)
+                );
+            }
+        }
+    }
+    root
 }

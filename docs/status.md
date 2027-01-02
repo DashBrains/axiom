@@ -1,5 +1,67 @@
 # Axiom status
 
+## M45 step 11a. Review follow-up and the cleanup thread
+
+Complete. The detached queue registry records the payer of each queue, and the
+recount uses it. A handed-off queue keeps its charge through release. An empty
+ring of a child job stays in the reaper's work until its payloads are freed,
+and the next turn refunds the ring before the process can settle (ADR 0070).
+ADRs 0067 and 0072 record the payer rules and the accepted lifetime of an IPC
+payload in flight. No dependency was added.
+
+- `tools/test-serial.sh stop limits msg-call jobs-root smp-holds smp-ipc smp-files mem-negative delegate-end last-close tickets waitset`
+  passed in 14 debug boots. After the change of the settlement order
+  `jobs-root stop smp-holds smp-ipc limits` passed again.
+- Kernel Clippy passed in production, with all test features together and with
+  each of the 99 test features alone. Host tests of `job-accounting` and `abi`,
+  formatting, layout and shell lint passed.
+- A deliberate early refund of the ring failed `jobs-root`. So did charging the
+  wrong job for a process, a message or a call.
+- Known limit, older than this step: ending a process with 255 threads that
+  never started holds `OBJECTS` for about 491,000 instructions. The limit is
+  250,000. Cleanup in steps is a separate change.
+
+## M45 step 11a-2. Per-job ownership, process inheritance, and local IPC payers
+
+Complete. Wired `JobId` ownership across processes, threads, address spaces,
+handles, member chunks, memory objects, channels, wait sets, devices, pins,
+fault ports, files/directories, and native IPC per ADR 0048 and ADR 0072.
+Children inherit their maker's job; `processes` counts live processes up
+ancestors from `publish` to `process::end`, while process charges keep the job
+alive until `reaper::release_settled` frees `PROCESS_BYTES`. Replaced `&mut Root`
+in `commit_part` and `address_space.rs` with `&mut ObjectArena`; implemented
+`IpcPayer::of`, immutable `Shared::payer`, and `ProcessLocal::ipc_payer` (zero
+`Arc` clones at depth 1). Extended recount and `jobs-root` with per-job
+attribution, depth-3 lifecycle, and sibling calls. No new dependency is added.
+
+- Changed: `kernel/src/{objects,memory,ipc,devices,process,syscall,tests}/`,
+  `tools/test-serial.sh`, `docs/{invariants,status}.md`.
+- Verification: `jobs-root`, `limits`, `mem-negative`, `msg`, `msg-call`,
+  `smp-ipc`, `threads`, `stop`, `thread-program`, `futex`, `delegate-end`,
+  `services`, `exceptions` and others passed in debug, seven of them in release
+  too. Host tests, layout and all-features Clippy passed. A memory charge and its
+  refund take 161 instructions with the root alone and 2,607 at depth 8.
+- Next: M45 step 11b not started.
+
+## M45 step 11a-1. Kernel job store, ABI records, and per-job IPC counters
+
+Complete. Added `ObjectKind::Job = 20`, `JobLimits` (32 B), and `JobInfo` (72 B)
+with layout tests (`version::CURRENT` stays 1.26). Added `Object::Job` and a
+depth-8 job tree in `objects/jobs.rs` with an inline root fast path, per-job
+`own_bytes`, self-reference lifetime, iterative upward cascade, non-root root-bucket
+transfers, and lock-free `Arc<IpcNode>` per-job IPC chains with iterative drop.
+Extended `job-recount` to verify every job's `own_bytes`, subtree totals,
+`child_jobs`, and IPC usage; added depth-8, depth-3 charge/IPC, outliving-handle,
+and 7-ancestor cascade checks to `jobs-root`. No new dependency is added.
+
+- Changed: `protocols/kernel-abi/src/{lib,job}.rs`, `kernel/job-accounting/src/lib.rs`,
+  `kernel/src/objects/{jobs,mod,handles}.rs`, `kernel/src/process/mod.rs`,
+  `kernel/src/ipc/mod.rs`, `kernel/src/syscall/{ipc,messages,message_call,object_wait,wait_set}.rs`,
+  `kernel/src/tests/{hooks,jobs_root,msg_call,tcp}.rs`, `tools/test-serial.sh`,
+  `docs/adr/{0048-jobs-and-quotas,0067-root-job-accounting}.md`, `docs/{invariants,status}.md`.
+- Verification: with step 11a-2, in one change.
+- Next: M45 step 11a-2 not started.
+
 ## M45 step 5c. Queue handoff and reaper disk turns
 
 Complete. A marked driver gives its detached queues to the reaper through

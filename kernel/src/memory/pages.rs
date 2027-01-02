@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use crate::objects::jobs::{Charge, Reservation, finish_charge};
+use crate::objects::jobs::{Charge, JobId, Reservation, finish_charge};
 use crate::objects::{ObjectArena, with_objects};
 
 use super::frame::{FRAME_BYTES, FRAME_SIZE, TRACKED_END};
@@ -37,7 +37,12 @@ impl Pages {
     ///
     /// [`MemoryError::OutOfFrames`] if that many cannot be promised, and
     /// [`MemoryError::OutOfHeap`] if there is no room for their list.
+    #[cfg(feature = "qemu-test")]
     pub(crate) fn promise(count: u64) -> Result<Self, MemoryError> {
+        Self::promise_in(JobId::Root, count)
+    }
+
+    pub(crate) fn promise_in(job: JobId, count: u64) -> Result<Self, MemoryError> {
         if count > TRACKED_END / FRAME_SIZE {
             return Err(MemoryError::OutOfFrames);
         }
@@ -45,7 +50,7 @@ impl Pages {
             .checked_mul(FRAME_BYTES + size_of::<Frame>())
             .ok_or(MemoryError::OutOfFrames)?;
         let reservation =
-            (bytes != 0).then(|| with_objects(|arena, _| arena.reserve_charge(bytes)));
+            (bytes != 0).then(|| with_objects(|arena, _| arena.reserve_charge_in(job, bytes)));
 
         let promised = {
             let mut memory = MEMORY.lock();
@@ -84,10 +89,23 @@ impl Pages {
     /// # Errors
     ///
     /// As for [`promise`](Self::promise) and [`supply`](Self::supply).
+    #[cfg(feature = "qemu-test")]
     pub(crate) fn new(count: u64) -> Result<Self, MemoryError> {
-        let mut pages = Self::promise(count)?;
+        Self::new_in(JobId::Root, count)
+    }
+
+    pub(crate) fn new_in(job: JobId, count: u64) -> Result<Self, MemoryError> {
+        let mut pages = Self::promise_in(job, count)?;
         while !pages.supply()? {}
         Ok(pages)
+    }
+
+    pub(crate) fn payer(&self) -> JobId {
+        match &self.charge {
+            Some(PageCharge::Draft(r)) => r.payer(),
+            Some(PageCharge::Live(c)) => c.payer(),
+            None => JobId::Root,
+        }
     }
 
     /// Takes and clears the next [`CLEAR_GROUP`] frames. Returns whether all

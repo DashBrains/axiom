@@ -1268,7 +1268,12 @@ and `handles` QEMU cases check these rules.
 
 [ADR 0067](adr/0067-root-job-accounting.md) describes the current scope.
 
-- **J1. The root ledger observes ownership.** Every live arena slot and each
+- **J1. The job tree observes ownership.** The root job sits inline on
+  `ObjectArena` (depth 1) with child `Object::Job` records up to depth 8.
+  Each child job charges its arena slot, boxed record, and 32-byte `IpcNode`
+  to its parent, retains itself while it has live processes, child jobs, or
+  nonzero `own_bytes`, and frees empty unreferenced ancestors upward in a
+  bounded iterative loop under `OBJECTS`. Every live arena slot and each
   boxed process, thread, and wait-set record contributes its layout size
   once. A process also contributes the control with its lock, table header,
   membership and reference counts, its initial 16-member thread and call-cleanup
@@ -1285,12 +1290,24 @@ and `handles` QEMU cases check these rules.
   each channel's fixed queue backing through detachment and deallocation.
   A native pair retains its control and both fixed rings until both ends
   retire. Detached contents drain outside the pair guard.
-  The root IPC counter adds the rounded capacity of each native payload
-  and reply buffer and the layouts of lazy ID tables and call records.
+  The root IPC counter and each non-root job's `IpcNode` chain add the rounded
+  capacity of each native payload and reply buffer and the layouts of lazy ID
+  tables and call records using atomic `fetch_add`/`fetch_sub` without taking
+  `OBJECTS`. Because ancestor counters update one level at a time, `job_info`
+  may transiently read a child's IPC usage slightly above its parent's while a
+  charge or refund is in flight. `IpcPayer::drop` frees `IpcNode` chains
+  iteratively; at most one chain per active in-flight payload can briefly outlive
+  a freed job (`<= 1,792` bytes across CPUs, 0 at quiet recount checkpoints).
   Each wait set contributes its record and full prepaid slot and timer
-  backing. Each device pin contributes its pinned bytes to the pinned
-  counter. Its table sits in the boot-allocated registry and adds no heap
-  charge.
+  backing. Each device pin contributes its pinned bytes to the requesting
+  process's job. Every process carries its `JobId` (inherited on `spawn` and
+  `process_create`), counts up ancestors from `publish` to `process::end`, and
+  keeps its job alive until `reaper::release_settled` frees `PROCESS_BYTES`.
+  Every object, page table, range, handle slab, member chunk, thread resource,
+  channel, and IPC allocation charges its ADR 0048/0072 job (local IPC reads
+  immutable `Pair` and locked `ProcessLocal`, cloning no `Arc` at depth 1).
+  The debug recount checks every job's `own_bytes`, subtree totals,
+  `child_jobs`, live `processes`, and IPC usage.
 - **J2. The charge follows the resource.** Draft processes, staged roots
   with their initial table frames, kernel stacks, and
   memory objects with their frame promises stay reserved under `OBJECTS`

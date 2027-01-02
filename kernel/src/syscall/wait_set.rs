@@ -250,6 +250,7 @@ const fn is_polled(object: &Object) -> Result<bool, AxiomError> {
         | Object::Memory(_)
         | Object::File(_)
         | Object::Directory(_)
+        | Object::Job(_)
         | Object::WaitSet(_)
         | Object::MediatedPorts
         | Object::DevicesRoot => Err(AxiomError::WrongKind),

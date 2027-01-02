@@ -40,7 +40,7 @@ use crate::ipc;
 use crate::ipc::calls::allocate_one;
 use crate::memory::heap;
 use crate::objects::address_space::{self, SpaceState};
-use crate::objects::jobs::{Charged, Record, Staged};
+use crate::objects::jobs::{Charge, IpcPayer, JobId, Record, Staged};
 use crate::objects::page_fault::{self, Fault};
 use crate::objects::reaper::{self, Teardown};
 use crate::objects::{
@@ -211,6 +211,8 @@ pub(crate) enum GrantSource {
     BootService {
         reader: Handle,
     },
+    #[cfg(feature = "test-jobs-root")]
+    KernelInJob(JobId),
     Process(ObjectId),
 }
 
@@ -359,7 +361,7 @@ pub(crate) fn spawn_kernel(request: NewProcess<'_>) -> Result<Handle, LoadError>
 /// counter reaches zero again, no further label can be issued.
 static NEXT_LABEL: AtomicU64 = AtomicU64::new(1);
 
-fn new_label() -> Result<u64, AxiomError> {
+pub(crate) fn new_label() -> Result<u64, AxiomError> {
     NEXT_LABEL
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |label| {
             (label != 0).then(|| label.wrapping_add(1))
@@ -374,10 +376,12 @@ enum ForeignPermission {
 }
 
 fn make_process(
+    (job, ipc_payer): (JobId, IpcPayer),
     (request, permission): (ProcessRequest, ForeignPermission),
 ) -> Result<Box<[Process; 1]>, AxiomError> {
     allocate_one(Process {
-        control: HandleState::allocate()?,
+        job,
+        control: HandleState::allocate((job, ipc_payer))?,
         address_space: None,
         state: ProcessState::Ready,
         started: false,
@@ -404,36 +408,57 @@ fn publish(
     (slot, space): (objects::ObjectReservation, ObjectId),
 ) -> ObjectId {
     let [building] = process.value.as_mut();
+    let job = building.job;
     building.address_space = Some(space);
     building.lock_handles().handles.publish(arena);
     let process = process.commit(arena);
-    arena.fill_reserved(slot, Object::Process(process))
+    let id = arena.fill_reserved(slot, Object::Process(process));
+    arena.adjust_processes(job, 1);
+    id
 }
 
 /// The private resources of a direct creation, owned here until publication.
 pub(crate) struct EmptyProcess {
+    job: JobId,
     process: Option<Staged<Box<[Process; 1]>>>,
     space: address_space::Unpublished,
 }
 
 impl EmptyProcess {
+    #[cfg(any(feature = "test-jobs-root", feature = "test-waitset"))]
     pub(crate) fn new(request: ProcessRequest) -> Result<Self, AxiomError> {
+        Self::new_in(JobId::Root, request)
+    }
+
+    pub(crate) fn new_in(job: JobId, request: ProcessRequest) -> Result<Self, AxiomError> {
         let limits = if request.fault_port != 0 {
             crate::arch::paging::USER_LIMITS
         } else {
             address_space::NATIVE_LIMITS
         };
-        Self::with_limits(request, limits)
+        Self::with_limits_in(job, request, limits)
     }
 
+    #[cfg(any(feature = "test-delegate-end", feature = "test-mem-negative"))]
     pub(crate) fn with_limits(request: ProcessRequest, limits: Span) -> Result<Self, AxiomError> {
-        let (record, root) = objects::with_objects(|arena, _| {
+        Self::with_limits_in(JobId::Root, request, limits)
+    }
+
+    pub(crate) fn with_limits_in(
+        job: JobId,
+        request: ProcessRequest,
+        limits: Span,
+    ) -> Result<Self, AxiomError> {
+        let (record, root, ipc_payer) = objects::with_objects(|arena, _| {
             (
-                arena.reserve_charge(PROCESS_BYTES),
-                arena.reserve_charge(address_space::ROOT_BYTES),
+                arena.reserve_charge_in(job, PROCESS_BYTES),
+                arena.reserve_charge_in(job, address_space::ROOT_BYTES),
+                arena.ipc_payer(job),
             )
         });
-        let process = match record.prepare(|| make_process((request, ForeignPermission::Denied))) {
+        let process = match record
+            .prepare(|| make_process((job, ipc_payer), (request, ForeignPermission::Denied)))
+        {
             Ok(process) => process,
             Err(error) => {
                 root.cancel();
@@ -448,11 +473,12 @@ impl EmptyProcess {
             }
         };
         let mut draft = Self {
+            job,
             process: Some(process),
             space,
         };
         if request.fault_port == 0 {
-            let handles = ProcessHandles::initial()?;
+            let handles = ProcessHandles::initial(job)?;
             if let Some(process) = &mut draft.process {
                 let [record] = process.value.as_mut();
                 objects::with_objects(|_, _| record.lock_handles().handles = handles);
@@ -495,7 +521,7 @@ impl EmptyProcess {
         (arena, handles): (&mut ObjectArena, &mut ProcessHandles),
         foreign_port: Option<ObjectId>,
     ) -> ProcessCreated {
-        let [space_slot, process_slot] = arena.reserve_pair();
+        let [space_slot, process_slot] = arena.reserve_pair(self.job);
         let space = self.space.publish(arena, space_slot);
         let process = self
             .process
@@ -554,22 +580,25 @@ impl Partial {
     }
 
     #[inline(never)]
-    fn reserve_resources(&mut self) -> Result<(ObjectId, ThreadPlace, usize), LoadError> {
-        self.handles = Some(ProcessHandles::initial().map_err(LoadError::Map)?);
+    fn reserve_resources(
+        &mut self,
+        job: JobId,
+    ) -> Result<(ObjectId, ThreadPlace, usize), LoadError> {
+        self.handles = Some(ProcessHandles::initial(job).map_err(LoadError::Map)?);
         let (alloc, stack_reserved) = {
             #[cfg(feature = "job-recount")]
             let _guard = usermode::recount_guard();
             let alloc = usermode::allocate_kernel_stack(usermode::AllocateMode::DrainOnOom)?;
             let reserved =
-                objects::with_objects(|arena, _| arena.reserve_kernel_stack_charge(alloc));
+                objects::with_objects(|arena, _| arena.reserve_kernel_stack_charge(job, alloc));
             (alloc, reserved)
         };
         let stack_slot = alloc.slot;
         self.kernel_stack = Some((alloc, stack_reserved));
         let (place, slot_reserved) =
-            objects::with_objects(|arena, _| arena.reserve_scheduler_slot())?;
+            objects::with_objects(|arena, _| arena.reserve_scheduler_slot_in(job))?;
         self.scheduler_slot = Some((place, slot_reserved));
-        let space = address_space::create()?;
+        let space = address_space::create_in(job)?;
         self.space = Some(space);
         Ok((space, place, stack_slot))
     }
@@ -601,6 +630,7 @@ impl Partial {
 }
 
 struct DraftPublish<'a> {
+    job: JobId,
     partial: &'a mut Partial,
     space: ObjectId,
     place: ThreadPlace,
@@ -616,7 +646,7 @@ struct DraftPublish<'a> {
 #[inline(never)]
 fn stage_process_record(
     arena: &mut ObjectArena,
-    (version, source): (Version, GrantSource),
+    (job, version, source): (JobId, Version, GrantSource),
     name: Name,
 ) -> Result<Staged<Box<[Process; 1]>>, AxiomError> {
     let settings = ProcessRequest {
@@ -635,7 +665,10 @@ fn stage_process_record(
     } else {
         ForeignPermission::Denied
     };
-    arena.stage(PROCESS_BYTES, || make_process((settings, permission)))
+    let ipc_payer = arena.ipc_payer(job);
+    arena.stage_in((job, PROCESS_BYTES), || {
+        make_process((job, ipc_payer), (settings, permission))
+    })
 }
 
 #[inline(never)]
@@ -645,6 +678,7 @@ fn publish_created(
     reserve_result: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<(), AxiomError>,
 ) -> Result<ObjectId, LoadError> {
     let DraftPublish {
+        job,
         partial,
         space,
         place,
@@ -668,6 +702,8 @@ fn publish_created(
         let parent = match source {
             GrantSource::Process(id) => Some(process_ref(arena, id)?),
             GrantSource::Kernel | GrantSource::BootService { .. } => None,
+            #[cfg(feature = "test-jobs-root")]
+            GrantSource::KernelInJob(_) => None,
         };
         let version = parent.map(|parent| parent.version);
         let control = parent.map(|parent| Arc::clone(&parent.control));
@@ -724,7 +760,7 @@ fn publish_created(
         check_result(registration.arena, registration.source_handles)?;
         let mut thread = new_thread(
             registration.arena,
-            (ObjectId::from_raw(0), limits, fault_port::Mode::Native),
+            (job, ObjectId::from_raw(0), limits, fault_port::Mode::Native),
             ((place, stack_slot), name),
         )?;
         let [first] = thread.as_mut();
@@ -734,7 +770,7 @@ fn publish_created(
             args: registers,
             thread_pointer: 0,
         });
-        let staged = stage_process_record(registration.arena, (start.version, source), name);
+        let staged = stage_process_record(registration.arena, (job, start.version, source), name);
         let mut process = match staged {
             Ok(process) => process,
             Err(error) => {
@@ -751,7 +787,7 @@ fn publish_created(
             registration.arena.drop_unshared(Object::Thread(thread));
             return Err(error);
         }
-        let [thread_slot, process_slot] = registration.arena.reserve_pair();
+        let [thread_slot, process_slot] = registration.arena.reserve_pair(job);
         for reference in copies.into_iter().flatten() {
             if let Err(error) = registration.retain_grant(reference) {
                 registration.arena.cancel_reserved(thread_slot);
@@ -816,13 +852,22 @@ pub(crate) fn create(
         return Err(LoadError::Map(AxiomError::InvalidArgument));
     }
 
+    let job = match source {
+        GrantSource::Process(parent) => {
+            objects::with_objects(|arena, _| arena.process_job(parent)).map_err(LoadError::Map)?
+        }
+        GrantSource::Kernel | GrantSource::BootService { .. } => JobId::Root,
+        #[cfg(feature = "test-jobs-root")]
+        GrantSource::KernelInJob(job) => job,
+    };
+
     let mut image_slot = None;
     ValidatedImage::validate_into(image, &mut image_slot)?;
     let image = image_slot
         .as_ref()
         .unwrap_or_else(|| panic!("validated image is present"));
     let mut partial = Partial::empty();
-    let (space, place, stack_slot) = partial.reserve_resources()?;
+    let (space, place, stack_slot) = partial.reserve_resources(job)?;
     let version = image.version();
     let entry = image.map(space)?;
     let start = Start { version, args };
@@ -830,6 +875,7 @@ pub(crate) fn create(
 
     publish_created(
         DraftPublish {
+            job,
             partial: &mut partial,
             space,
             place,
@@ -898,6 +944,8 @@ impl Registration<'_> {
             GrantSource::Kernel | GrantSource::BootService { .. } => {
                 self.source_handles.attenuate(handle, rights)?
             }
+            #[cfg(feature = "test-jobs-root")]
+            GrantSource::KernelInJob(_) => self.source_handles.attenuate(handle, rights)?,
             GrantSource::Process(_) => {
                 let version = self
                     .version
@@ -986,25 +1034,48 @@ pub(crate) fn address_space_id(arena: &ObjectArena, id: ObjectId) -> Result<Obje
         .ok_or(AxiomError::InvalidHandle)
 }
 
-fn free_thread_stack(
-    arena: &mut ObjectArena,
-    stack: Charged<usize>,
-    slot_charge: objects::jobs::Charge,
-) {
-    arena.return_kernel_stack_charge(stack.value, stack.charge);
-    usermode::release_kernel_stack(stack.value);
-    arena.return_scheduler_slot_charge(slot_charge);
+#[derive(Default)]
+struct ThreadRefunds {
+    stacks: Option<Charge>,
+    slots: Option<Charge>,
+    freed: Option<Charge>,
+    stack_slots: [Option<usize>; MEMBER_CHUNK],
+}
+
+impl ThreadRefunds {
+    fn merge(sum: &mut Option<Charge>, charge: Charge) {
+        if let Some(sum) = sum {
+            sum.merge(charge);
+        } else {
+            *sum = Some(charge);
+        }
+    }
+
+    fn settle(self, arena: &mut ObjectArena) {
+        if let Some(stacks) = self.stacks {
+            arena.add_stack_cache(stacks);
+        }
+        if let Some(slots) = self.slots {
+            arena.return_scheduler_slot_charge(slots);
+        }
+        if let Some(freed) = self.freed {
+            arena.give_back(freed);
+        }
+        for slot in self.stack_slots.into_iter().flatten() {
+            usermode::release_kernel_stack(slot);
+        }
+    }
 }
 
 fn new_thread(
     arena: &mut ObjectArena,
-    (process, limits, mode): (ObjectId, Span, fault_port::Mode),
+    (job, process, limits, mode): (JobId, ObjectId, Span, fault_port::Mode),
     ((place, stack_slot), name): ((ThreadPlace, usize), Name),
 ) -> Result<Record<Thread>, AxiomError> {
-    let fault = arena.allocate_record(objects::fault_port::Saved::allocate)?;
-    let mut thread = match arena
-        .allocate_record(|| allocate_thread((process, limits, mode), ((place, stack_slot), name)))
-    {
+    let fault = arena.allocate_record(job, objects::fault_port::Saved::allocate)?;
+    let mut thread = match arena.allocate_record(job, || {
+        allocate_thread((process, limits, mode), ((place, stack_slot), name))
+    }) {
         Ok(thread) => thread,
         Err(error) => {
             fault.free_in(arena);
@@ -1073,6 +1144,7 @@ pub(crate) fn create_thread(
 ) -> Result<ObjectId, AxiomError> {
     check_thread_target(arena, (caller, id))?;
     let process = process_ref(arena, id)?;
+    let job = process.job;
     let control = (caller != id || own.is_none()).then(|| Arc::clone(&process.control));
     let mut target = control.as_ref().map(|control| control.lock());
     let (handles, caller_local) = match own {
@@ -1103,8 +1175,8 @@ pub(crate) fn create_thread(
     }
 
     let stack = usermode::allocate_kernel_stack(usermode::AllocateMode::Direct)?;
-    let stack_reserved = arena.reserve_kernel_stack_charge(stack);
-    let (sched_place, slot_reserved) = match arena.reserve_scheduler_slot() {
+    let stack_reserved = arena.reserve_kernel_stack_charge(job, stack);
+    let (sched_place, slot_reserved) = match arena.reserve_scheduler_slot_in(job) {
         Ok(reserved) => reserved,
         Err(error) => {
             arena.cancel_kernel_stack(stack.slot, stack_reserved);
@@ -1114,7 +1186,11 @@ pub(crate) fn create_thread(
     let inserted = (|| {
         let mut member_index = MemberIndex::FIRST;
         let mut thread = arena.ensure_slots(1, |arena| {
-            let thread = new_thread(arena, (id, limits, mode), ((sched_place, stack.slot), name))?;
+            let thread = new_thread(
+                arena,
+                (job, id, limits, mode),
+                ((sched_place, stack.slot), name),
+            )?;
             if let Some(handles) = handles
                 && let Err(error) = handles.ensure(arena, 1)
             {
@@ -1134,7 +1210,7 @@ pub(crate) fn create_thread(
         record.member_index = member_index;
         objects::fault_port::assign_owner(record);
         arena
-            .insert(Object::Thread(thread))
+            .insert_in(job, Object::Thread(thread))
             .map(|id| (id, member_index))
     })();
     let (thread, member_index) = match inserted {
@@ -1332,6 +1408,7 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
         return;
     };
     if matches!(process.state, ProcessState::Ready | ProcessState::Running) {
+        let job = process.job;
         process.lock_handles().ended = true;
         process.state = reason;
         let Some(space) = process.address_space else {
@@ -1342,6 +1419,7 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
         };
         space.lock().end();
         fault_port::end_process(arena, objects::fault_port::process_id(id));
+        arena.adjust_processes(job, -1);
     }
 
     // By chunk of 16, because a thread that stops leaves the table and a full
@@ -1350,6 +1428,7 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
     let chunks =
         process_ref(arena, id).map_or(0, |process| process.lock_handles().local.installed_chunks());
     for chunk in 0..chunks {
+        let mut refunds = ThreadRefunds::default();
         let members = process_ref(arena, id).map_or([None; MEMBER_CHUNK], |process| {
             process.lock_handles().local.chunk_threads(chunk)
         });
@@ -1360,7 +1439,9 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
                 continue;
             };
             match state {
-                ThreadLife::Created => stop_created(arena, id, thread),
+                ThreadLife::Created => {
+                    forget_thread_into(arena, (id, thread, ThreadEnd::WithProcess), &mut refunds)
+                }
                 ThreadLife::Live => {
                     if let Some(slot) = live.get_mut(len) {
                         *slot = *place;
@@ -1375,6 +1456,7 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
         {
             scheduler::mark_places(places, ThreadEnd::WithProcess);
         }
+        refunds.settle(arena);
         #[cfg(feature = "test-threads")]
         crate::tests::threads::after_end_batch(arena, id, chunk);
     }
@@ -1386,11 +1468,21 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
 
 /// Takes a thread that has stopped, or never started, off the process `id`,
 /// stores how it ended, and wakes those who wait for that. No CPU owns its
-/// slot. The stack and fault record can be reused before dropping the reference.
+/// slot. The refund returns the stack to the cache before another thread uses it.
 pub(crate) fn forget_thread(
     arena: &mut ObjectArena,
     id: ObjectId,
     (thread, end): (ObjectId, ThreadEnd),
+) {
+    let mut refunds = ThreadRefunds::default();
+    forget_thread_into(arena, (id, thread, end), &mut refunds);
+    refunds.settle(arena);
+}
+
+fn forget_thread_into(
+    arena: &mut ObjectArena,
+    (id, thread, end): (ObjectId, ObjectId, ThreadEnd),
+    refunds: &mut ThreadRefunds,
 ) {
     let info = thread_ref(arena, thread)
         .ok()
@@ -1422,16 +1514,17 @@ pub(crate) fn forget_thread(
                 "freeing kernel stack while leaving claim holds"
             );
         }
-        free_thread_stack(
-            arena,
-            Charged {
-                value: stack_slot,
-                charge,
-            },
-            slot_charge,
-        );
+        let stacks = if stack_slot < usermode::USER_STACK_SLOTS {
+            &mut refunds.stacks
+        } else {
+            &mut refunds.freed
+        };
+        ThreadRefunds::merge(stacks, charge);
+        let next = refunds.stack_slots.iter_mut().find(|slot| slot.is_none());
+        *next.unwrap_or_else(|| panic!("thread refund exceeds a member chunk")) = Some(stack_slot);
+        ThreadRefunds::merge(&mut refunds.slots, slot_charge);
         if let Some(fault) = fault {
-            fault.free_in(arena);
+            ThreadRefunds::merge(&mut refunds.freed, fault.deallocate());
         }
     }
     conditions::changed(arena, thread, Conditions::SETTLED);
@@ -1586,7 +1679,8 @@ pub(crate) const fn check_can_leave(kind: ObjectKind) -> Result<(), AxiomError> 
         | ObjectKind::MediatedPorts
         | ObjectKind::DevicesRoot
         | ObjectKind::Device
-        | ObjectKind::FaultPort => Ok(()),
+        | ObjectKind::FaultPort
+        | ObjectKind::Job => Ok(()),
         ObjectKind::Task
         | ObjectKind::Process
         | ObjectKind::Thread

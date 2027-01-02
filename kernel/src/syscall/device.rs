@@ -207,7 +207,7 @@ pub(super) fn pin(caller: ObjectId, device: u64, pointer: u64) -> Result<u64, Ca
         device::check_pin(round.arena, (id, caller), (memory, span))?;
         let present = round.memory.ready()?;
 
-        let frames = device::pin(round.arena, id, (memory, span))?;
+        let frames = device::pin(round.arena, (id, caller), (memory, span))?;
         write_addresses(&present, &addresses, frames);
         Ok(0)
     })

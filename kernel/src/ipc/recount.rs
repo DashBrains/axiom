@@ -2,6 +2,8 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::objects::jobs::JobId;
+
 const CLOSED: usize = 1 << (usize::BITS - 1);
 static ROUNDS: AtomicUsize = AtomicUsize::new(0);
 
@@ -94,7 +96,11 @@ pub(crate) fn with_quiet<R>(
 enum Queue {
     Free(Option<usize>),
     Attached,
-    Detached { fixed: usize, payload: usize },
+    Detached {
+        payer: JobId,
+        fixed: usize,
+        payload: usize,
+    },
 }
 
 pub(crate) struct Queues {
@@ -125,10 +131,14 @@ impl Queues {
         Ok(slot)
     }
 
-    pub(super) fn detach(&mut self, slot: usize, (fixed, payload): (usize, usize)) {
+    pub(super) fn detach(&mut self, slot: usize, (payer, fixed, payload): (JobId, usize, usize)) {
         let entry = self.entry(slot);
         assert!(matches!(entry, Queue::Attached), "a queue detaches once");
-        *entry = Queue::Detached { fixed, payload };
+        *entry = Queue::Detached {
+            payer,
+            fixed,
+            payload,
+        };
     }
 
     pub(super) fn clear_payload(&mut self, slot: usize) {
@@ -161,16 +171,17 @@ impl Queues {
         self.slots.capacity() * size_of::<Queue>()
     }
 
-    pub(crate) fn detached_bytes(&self) -> (usize, usize) {
-        self.slots
-            .iter()
-            .fold((0, 0), |(fixed, payload), entry| match *entry {
-                Queue::Detached {
-                    fixed: backing,
-                    payload: buffers,
-                } => (fixed + backing, payload + buffers),
-                Queue::Attached | Queue::Free(_) => (fixed, payload),
-            })
+    pub(crate) fn detached(&self, mut count: impl FnMut(JobId, usize, usize)) {
+        for entry in &self.slots {
+            if let Queue::Detached {
+                payer,
+                fixed,
+                payload,
+            } = *entry
+            {
+                count(payer, fixed, payload);
+            }
+        }
     }
 
     fn entry(&mut self, slot: usize) -> &mut Queue {

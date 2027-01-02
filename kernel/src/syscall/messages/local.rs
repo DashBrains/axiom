@@ -187,7 +187,10 @@ fn send_round(round: &LocalRound<'_>, bytes: (u64, u64)) -> Result<(), Fallback>
     space.check_live()?;
     let payload = space.check(&buffer)?;
     let present = round.memory.pages_present().ok_or(Fallback::Pages)?;
-    let allocate = || Payload::allocate_local(payload.len()).map_err(|_| Fallback::Allocation);
+    let allocate = || {
+        Payload::allocate_local(round.end.payer().clone(), payload.len())
+            .map_err(|_| Fallback::Allocation)
+    };
     // Longer input can select a reply. Classify it before staging any charge.
     let draft = (payload.len() < 2).then(allocate).transpose()?;
     let mut pair = round.lock_pair()?;

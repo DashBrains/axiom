@@ -15,13 +15,17 @@ allowance. The refund takes no objects lock.
 
 The destination channel's job owns the queued request or ordinary
 message. The caller's channel job owns the lazy call ID table. The
-calling thread's job owns the reply buffer and call record. All three
-resolve to the root job today. A call admits the charges together.
+calling thread's job owns the reply buffer and call record. User programs
+currently run in root. For a child job the same charge also updates the
+job's node chain. A call admits the charges together.
 The caller's handle table pays for its backing, including the slots
 reserved for replies.
 
 Each charge travels with its allocation through queue detachment,
-receive, and call completion. Drops free the allocation first. A
+receive, and call completion. Drops free the allocation first. A payload in
+flight inside one system call may briefly outlive its job. Its node chain
+keeps the ancestor counters correct and retains up to 1,792 bytes of
+uncharged node memory across CPUs (J1). A
 discarded reply needs no new payload buffer. An abandoned call returns
 its reply backing and leaves its endpoint's ID table available for late
 replies. Empty native payloads and legacy sends use their existing

@@ -887,17 +887,19 @@ pub(crate) fn take_pin(address: pci::Address) -> Option<Pin> {
 }
 
 /// Walks every PCI entry's pins and detached device work under `OBJECTS` -> `PCI`,
-/// returning total pinned bytes derived from the pin records.
+/// reporting each pin's payer and pinned bytes derived from the pin records.
 #[cfg(feature = "job-recount")]
-pub(crate) fn recount_devices(arena: &crate::objects::ObjectArena) -> usize {
+pub(crate) fn recount_devices(
+    arena: &crate::objects::ObjectArena,
+    mut on_pin: impl FnMut(crate::objects::jobs::JobId, usize),
+) {
     use job_accounting::Usage;
 
     let registry = PCI.lock();
     let Some(registry) = registry.as_ref() else {
-        return 0;
+        return;
     };
 
-    let mut pinned_bytes = 0usize;
     for entry in &registry.entries {
         for pin in entry.pins.iter() {
             let memory = arena
@@ -915,9 +917,7 @@ pub(crate) fn recount_devices(arena: &crate::objects::ObjectArena) -> usize {
                 Usage::pinned(bytes),
                 "a pin's charge differs from its pinned pages"
             );
-            pinned_bytes = pinned_bytes
-                .checked_add(bytes)
-                .unwrap_or_else(|| panic!("pinned bytes fit"));
+            on_pin(pin.charge.payer(), bytes);
         }
 
         if let Owner::Device(assignment) = &entry.owner {
@@ -972,7 +972,6 @@ pub(crate) fn recount_devices(arena: &crate::objects::ObjectArena) -> usize {
             );
         }
     }
-    pinned_bytes
 }
 
 /// The source of an entry that has a vector, and whether the entry is masked in the table,

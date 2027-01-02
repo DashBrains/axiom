@@ -51,7 +51,12 @@ pub(super) fn call(caller: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
         crate::tests::record_local_start();
     }
     let (thread, first_park) = match local {
-        Ok((thread, block)) => (thread, Some(block)),
+        Ok((thread, block)) => {
+            #[cfg(feature = "test-jobs-root")]
+            crate::tests::jobs_root::LOCAL_CALL_STARTS
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            (thread, Some(block))
+        }
         Err(_) => (
             begin(caller, handle, (pointer, deadline, &mut reply))?,
             None,
@@ -378,7 +383,7 @@ struct RequestDraft {
 
 enum DraftSource<'a> {
     Arena(&'a ObjectArena, ObjectId),
-    Mapped(ThreadPlace),
+    Mapped(ThreadPlace, IpcPayer, IpcPayer),
 }
 
 #[inline(never)]
@@ -394,16 +399,29 @@ fn stage_request(
     };
     let mut reply_usage = Payload::usage(input.reply.bytes.len())?;
     reply_usage.records = Active::BYTES;
-    let (growth, [sender, peer, caller]) = match source {
+    let (growth, place, [sender, peer, caller]) = match source {
         DraftSource::Arena(arena, thread) => (
             Growth::Allowed,
+            crate::process::thread_ref(arena, thread)?.place,
             [
                 IpcPayer::of(arena, route.sender),
                 IpcPayer::of(arena, route.peer),
                 IpcPayer::of(arena, thread),
             ],
         ),
-        DraftSource::Mapped(_) => (Growth::MappedOnly, [IpcPayer; 3]),
+        DraftSource::Mapped(place, pair_payer, caller_payer) => (
+            Growth::MappedOnly,
+            place,
+            [
+                if needs_entries {
+                    pair_payer.clone()
+                } else {
+                    IpcPayer::ROOT
+                },
+                pair_payer,
+                caller_payer,
+            ],
+        ),
     };
     let [entry_charge, request_charge, reply_charge] = IpcCharge::reserve([
         (sender, table),
@@ -419,10 +437,6 @@ fn stage_request(
     request.read_part_in(copy, (0, payload.as_mut_slice()));
     let Some(original) = payload.as_slice().first_chunk::<2>().copied() else {
         panic!("validated call request lacks its ID");
-    };
-    let place = match source {
-        DraftSource::Arena(arena, thread) => crate::process::thread_ref(arena, thread)?.place,
-        DraftSource::Mapped(place) => place,
     };
     let record = allocate_reply(
         owner,

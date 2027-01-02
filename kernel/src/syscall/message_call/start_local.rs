@@ -95,7 +95,7 @@ pub(super) fn start(
         mut payload,
         record,
     } = stage_request(
-        DraftSource::Mapped(place),
+        DraftSource::Mapped(place, pair.payer().clone(), state.local.ipc_payer().clone()),
         (&owner, route, full.is_none()),
         (&input, &request_bytes, &copy),
     )

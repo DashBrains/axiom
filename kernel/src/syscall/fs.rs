@@ -342,7 +342,7 @@ pub(super) fn open(
             }
             handles.check_room(1)?;
             arena.ensure_slots(1, |arena| handles.ensure(arena, 1))?;
-            let id = arena.insert(object)?;
+            let id = arena.insert_in(handles.job(), object)?;
             handles
                 .insert(access, id)
                 .inspect_err(|_| drop_reference(arena, id))
@@ -384,7 +384,7 @@ impl OpenSlots {
         handles.check_room(1)?;
         let handle = arena.ensure_slots(1, |arena| handles.reserve_one(arena))?;
         let object = arena
-            .reserve()
+            .reserve_in(handles.job())
             .unwrap_or_else(|_| panic!("the open object slot is ready"));
 
         Ok(Self { object, handle })

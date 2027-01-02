@@ -127,7 +127,7 @@ fn make(
     }
     handles.check_room(1)?;
     arena.ensure_slots(1, |arena| handles.ensure(arena, 1))?;
-    let id = arena.insert(Object::Device(device))?;
+    let id = arena.insert_in(handles.job(), Object::Device(device))?;
     let handle = handles
         .insert(Access::new(ObjectKind::Device, RIGHTS), id)
         .inspect_err(|_| drop_reference(arena, id))?;
@@ -403,7 +403,7 @@ pub(crate) fn map_registers(
     }
     handles.check_room(1)?;
     arena.ensure_slots(1, |arena| handles.ensure(arena, 1))?;
-    let object = arena.insert(Object::Memory(memory))?;
+    let object = arena.insert_in(handles.job(), Object::Memory(memory))?;
     handles
         .insert(Access::new(ObjectKind::MemoryRegion, rights), object)
         .inspect_err(|_| drop_reference(arena, object))
@@ -463,13 +463,14 @@ pub(crate) fn check_pin(
 /// If the caller has not passed [`check_pin`].
 pub(crate) fn pin(
     arena: &mut ObjectArena,
-    id: ObjectId,
+    (id, caller): (ObjectId, ObjectId),
     (memory, span): (ObjectId, Span),
 ) -> Result<&[Frame], AxiomError> {
     let address = arena.get(id).map_err(arena_error)?.as_device()?.address;
+    let job = arena.process_job(caller)?;
     let pages = span.length() / FRAME_SIZE;
     let bytes = crate::memory::to_usize(span.length());
-    let reserved = arena.reserve_pinned(bytes);
+    let reserved = arena.reserve_pinned_in(job, bytes);
     if let Err(error) = arena.retain(memory).map_err(arena_error) {
         reserved.cancel_in(arena);
         return Err(error);
@@ -555,7 +556,7 @@ fn insert_interrupt(
     }
     handles.check_room(1)?;
     arena.ensure_slots(1, |arena| handles.ensure(arena, 1))?;
-    let object = arena.insert(Object::Interrupt(interrupt))?;
+    let object = arena.insert_in(handles.job(), Object::Interrupt(interrupt))?;
     let handle = handles
         .insert(Access::new(ObjectKind::Interrupt, Rights::READ), object)
         .inspect_err(|_| drop_reference(arena, object))?;

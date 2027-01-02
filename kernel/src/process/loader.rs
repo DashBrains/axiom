@@ -27,7 +27,7 @@ use vfs::{FileSystem, Location, NodeId, NodeKind, OpenOptions, Position};
 use crate::console::{boot_log, println};
 use crate::filesystem::{self, Namespace};
 use crate::memory::{Pages, to_usize};
-use crate::objects::{self, address_space};
+use crate::objects::{self, address_space, jobs::JobId};
 #[cfg(feature = "qemu-test")]
 use crate::process::UserReturn;
 use crate::process::services::Service;
@@ -198,7 +198,7 @@ impl Drop for ProgramBytes {
 
 /// Copies a program file into a heap buffer. Files larger than any valid
 /// program are refused before anything is allocated (`InvalidImage`).
-pub(crate) fn read_program(node: NodeId) -> Result<ProgramBytes, AxiomError> {
+pub(crate) fn read_program(job: JobId, node: NodeId) -> Result<ProgramBytes, AxiomError> {
     filesystem::with_fs(|fs| {
         let stat = fs.stat(node)?;
         if stat.kind != NodeKind::File {
@@ -226,7 +226,7 @@ pub(crate) fn read_program(node: NodeId) -> Result<ProgramBytes, AxiomError> {
             });
         }
 
-        let reservation = objects::with_objects(|arena, _| arena.reserve_charge(size));
+        let reservation = objects::with_objects(|arena, _| arena.reserve_charge_in(job, size));
         let image = reservation.prepare(read)?;
         Ok(objects::with_objects(|arena, _| {
             let objects::jobs::Charged {
@@ -248,7 +248,7 @@ pub(crate) fn program_image(name: &str) -> Result<ProgramBytes, LoadError> {
     }
 
     let node = filesystem::with_fs(|fs| find_in_bin(fs, name))?.ok_or(LoadError::NotFound)?;
-    let image = read_program(node);
+    let image = read_program(JobId::Root, node);
     filesystem::close(node);
 
     Ok(image?)
@@ -335,18 +335,24 @@ pub(crate) fn map_segments(
     image: &[u8],
     plan: &LoadPlan,
 ) -> Result<(), LoadError> {
+    let job = objects::with_objects(|arena, _| arena.owner_job(space));
     for segment in plan.segments() {
-        map_segment(space, image, segment)?;
+        map_segment((space, job), image, segment)?;
     }
     Ok(())
 }
 
-fn map_segment(space: ObjectId, image: &[u8], segment: &Segment) -> Result<(), LoadError> {
+fn map_segment(
+    (space, job): (ObjectId, JobId),
+    image: &[u8],
+    segment: &Segment,
+) -> Result<(), LoadError> {
     let permissions = segment.permissions.mapping();
     let (first, end) = segment.pages();
     let bytes = segment.file_bytes(image).ok_or(AxiomError::InvalidImage)?;
 
-    let mut pages = Pages::new((end - first) / user::PAGE_SIZE).map_err(AxiomError::from)?;
+    let mut pages =
+        Pages::new_in(job, (end - first) / user::PAGE_SIZE).map_err(AxiomError::from)?;
     pages
         .write(segment.vaddr - first, bytes)
         .ok_or(AxiomError::InvalidImage)?;

@@ -6,7 +6,7 @@
 ## Decision and scope
 
 A channel queue owns its release record from channel creation. The record
-holds the queue backing, a root charge, and space for one work link. Legacy
+holds the queue backing, the channel creator's charge, and one work link. Legacy
 queues keep their fixed message storage. Native queues store their four
 slots in the record allocation. Returning an arena slot does not refund the
 queue. Its charge ends when the heap can reuse the queue backing.
@@ -78,10 +78,12 @@ A marked driver moves its remaining chain to its thread object under
 a reference to the thread even if its last handle closes. The process
 waits for the chain before starting teardown. Queue records keep their
 original charges and completion links. In recount builds each detached
-backing is published under `OBJECTS` at detachment, including staged
-sends. The release hold stages payloads for freeing outside the lock before
-the next reference. The recount waits for the staged refunds. Ring restore
-and refund stay under `OBJECTS`.
+backing and its payer are published under `OBJECTS` at detachment, including
+staged sends. The release hold stages payloads for freeing outside the lock
+before the next reference. A child job's ring stays in the work item through
+the payload refund, including when it carries no handles. The following step
+frees or restores the ring before completing the work item. The recount waits
+for the staged refunds. Ring restore and refund stay under `OBJECTS`.
 
 A ready job that releases the last file or directory reference leaves the
 pin on the disk FIFO. One prepaid waiter joins the existing turn order

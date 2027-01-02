@@ -16,7 +16,7 @@ use object_arena::ObjectId;
 
 use super::{
     ObjectArena, PROCESS_THREADS, arena_error,
-    jobs::{Charge, Reservation, Staged},
+    jobs::{Charge, IpcPayer, JobId, Reservation, Staged},
     with_objects,
 };
 use crate::console::InputClaim;
@@ -97,6 +97,8 @@ impl MemberChunk {
 }
 
 pub(crate) struct ProcessLocal {
+    job: JobId,
+    ipc_payer: IpcPayer,
     chunks: [Option<Box<MemberChunk>>; MEMBER_CHUNKS],
     installed: u8,
     count: u16,
@@ -110,10 +112,12 @@ impl ProcessLocal {
     #[cfg(feature = "test-jobs-root")]
     pub(crate) const MEMBER_CHUNK_BYTES: usize = MemberChunk::BYTES;
 
-    fn new(first: Box<MemberChunk>) -> Self {
+    fn new(first: Box<MemberChunk>, (job, ipc_payer): (JobId, IpcPayer)) -> Self {
         let mut chunks = [const { None }; MEMBER_CHUNKS];
         chunks[0] = Some(first);
         Self {
+            job,
+            ipc_payer,
             chunks,
             installed: 1,
             count: 0,
@@ -121,6 +125,10 @@ impl ProcessLocal {
             chunk_charge: None,
             input_claim: None,
         }
+    }
+
+    pub(crate) fn ipc_payer(&self) -> &IpcPayer {
+        &self.ipc_payer
     }
 
     fn installed_chunks_slice(&self) -> &[Option<Box<MemberChunk>>] {
@@ -177,7 +185,7 @@ impl ProcessLocal {
             return Err(AxiomError::OutOfMemory);
         }
         let charged = arena
-            .stage(MemberChunk::BYTES, MemberChunk::allocate)?
+            .stage_in((self.job, MemberChunk::BYTES), MemberChunk::allocate)?
             .commit(arena);
         if let Some(slot) = self.chunks.get_mut(next) {
             *slot = Some(charged.value);
@@ -384,25 +392,33 @@ unsafe impl Allocator for ControlAllocator {
 }
 
 impl HandleState {
-    pub(crate) fn allocate() -> Result<HandleControl, AxiomError> {
+    pub(crate) fn allocate(payer: (JobId, IpcPayer)) -> Result<HandleControl, AxiomError> {
         let first_chunk = MemberChunk::allocate()?;
         let mut control =
             Arc::try_new_uninit_in(ControlAllocator).map_err(|_| AxiomError::OutOfMemory)?;
         let slot = Arc::get_mut(&mut control)
             .unwrap_or_else(|| panic!("fresh process control has one owner"));
-        Self::init_control(slot, first_chunk);
+        Self::init_control(slot, first_chunk, payer);
         // SAFETY: the unique control allocation was initialized above.
         Ok(unsafe { control.assume_init() })
     }
 
     #[inline(never)]
-    fn init_control(slot: &mut MaybeUninit<Lock<Self>>, first_chunk: Box<MemberChunk>) {
+    fn init_control(
+        slot: &mut MaybeUninit<Lock<Self>>,
+        first_chunk: Box<MemberChunk>,
+        payer: (JobId, IpcPayer),
+    ) {
+        let job = payer.0;
         slot.write(Lock::new(
             LockName::Process,
             Self {
-                handles: ProcessHandles::empty(),
+                handles: ProcessHandles {
+                    job,
+                    ..ProcessHandles::empty()
+                },
                 ended: false,
-                local: ProcessLocal::new(first_chunk),
+                local: ProcessLocal::new(first_chunk, payer),
             },
         ));
     }
@@ -561,6 +577,7 @@ pub(crate) fn cache_counts() -> (usize, usize) {
 
 #[derive(Default)]
 pub(crate) struct ProcessHandles {
+    job: JobId,
     bindings: [Cell<Option<CachedBinding>>; BINDINGS],
     prepared: [Option<PreparedReference>; BINDINGS],
     backing: Option<Box<[Backing; 1]>>,
@@ -571,6 +588,7 @@ pub(crate) struct ProcessHandles {
 impl ProcessHandles {
     pub(crate) const fn empty() -> Self {
         Self {
+            job: JobId::Root,
             bindings: [const { Cell::new(None) }; BINDINGS],
             prepared: [const { None }; BINDINGS],
             backing: None,
@@ -579,13 +597,18 @@ impl ProcessHandles {
         }
     }
 
+    pub(crate) const fn job(&self) -> JobId {
+        self.job
+    }
+
     /// The first slab of a private native process, acquired outside OBJECTS.
-    pub(crate) fn initial() -> Result<Self, AxiomError> {
+    pub(crate) fn initial(job: JobId) -> Result<Self, AxiomError> {
         let bytes = Backing::initial_bytes()?;
-        let reserved = with_objects(|arena, _| arena.reserve_charge(bytes));
+        let reserved = with_objects(|arena, _| arena.reserve_charge_in(job, bytes));
         let staged = reserved.prepare(Backing::allocate)?;
         let backing = Backing::staged(staged);
         Ok(Self {
+            job,
             backing: Some(backing),
             ..Self::empty()
         })
@@ -788,8 +811,9 @@ impl ProcessHandles {
     #[cold]
     fn grow(&mut self, arena: &mut ObjectArena) -> Result<(), AxiomError> {
         self.check_room(self.free_slots() + 1)?;
+        let job = self.job;
         let Some(backing) = self.backing_mut() else {
-            let staged = arena.stage(Backing::initial_bytes()?, Backing::allocate)?;
+            let staged = arena.stage_in((job, Backing::initial_bytes()?), Backing::allocate)?;
             let mut backing = Backing::staged(staged);
             let [record] = backing.as_mut();
             record.publish(arena);
@@ -803,7 +827,7 @@ impl ProcessHandles {
         } else {
             0
         };
-        let staged = arena.stage(bytes + size, || {
+        let staged = arena.stage_in((job, bytes + size), || {
             let mut withdrawals = Vec::new();
             if index {
                 heap::provision(size, || withdrawals.try_reserve_exact(TABLE_LIMIT))
@@ -1046,6 +1070,7 @@ fn tracked(access: Access) -> bool {
         | ObjectKind::File
         | ObjectKind::Directory
         | ObjectKind::NetDevice
+        | ObjectKind::Job
         | ObjectKind::DevicesRoot
         | ObjectKind::Device
         | ObjectKind::Interrupt
