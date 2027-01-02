@@ -25,9 +25,9 @@ dependency is added.
   (+0.35% vs 53,787), 55,246 cold (+2.71%); echo 14,870 (+0.02% vs 14,867);
   futex switch 7,016 (+0.04% vs 7,013); 8-stack batch `MEMORY` holds 3,296
   (unmap) and 4,729 (free).
-- Verification: `tools/ci.sh checks` passed; 22 briefed cases passed in default
-  debug and `--release` (port 50471, `CARGO_INCREMENTAL=0`); all three
-  deliberate mistakes failed deterministically and were reverted.
+- Verification: `threads`, `smp` and `jobs-root` passed in default debug on a
+  Mac. All three deliberate mistakes failed and were reverted. The full suite
+  in debug and release and `tools/ci.sh checks` run on the pull request.
 - Next: M45 step 10b, piece 2 (watcher cap) not started.
 
 ## M44 object locks, step 6g part 1. Prepared call references
