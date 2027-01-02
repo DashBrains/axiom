@@ -15,8 +15,8 @@ use cpu_state::{CpuIndex, Next, Old, ThreadPlace, Turn};
 use super::cpu;
 use super::idle::{Wake, work_for_kernel_thread};
 use super::{
-    Block, HAS_STOPPED, QueueKind, SCHEDULER, ThreadSet, ThreadSlot, ThreadState, has_ports_slot,
-    kernel_slot, slot_ref,
+    Block, HAS_STOPPED, QueueKind, SCHEDULER, ThreadSlot, ThreadState, has_ports_slot, kernel_slot,
+    slot_ref,
 };
 use crate::arch::{self, user};
 use crate::objects::ports;
@@ -276,7 +276,7 @@ pub(super) fn finish() {
                 }
                 Some((_, true)) => {
                     scheduler.push_back(QueueKind::Runnable, node);
-                    Left::CanRun(Wake::for_threads(&scheduler, ThreadSet::only(left.index())))
+                    Left::CanRun(Wake::for_place(&scheduler, left))
                 }
                 _ => Left::Nothing,
             }

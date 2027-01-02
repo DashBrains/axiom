@@ -420,10 +420,11 @@ impl ObjectArena {
 /// A process's handle table.
 pub(crate) use handles::{HandleControl, HandleState, ProcessHandles, ProcessLocal};
 
-/// An open-file description and the scheduler slot that has its turn.
+/// An open-file description and the thread place that has its turn.
 pub(crate) struct File {
     pub(crate) description: vfs::OpenFile,
-    pub(crate) turn_owner: Option<usize>,
+    pub(crate) turn_owner: ThreadPlace,
+    pub(crate) turn_waiters: WaitList,
 }
 
 /// An owning reference, including the rights to withdraw if it is a handle.
@@ -855,7 +856,8 @@ pub(crate) struct Thread {
     /// Where the first thread of a process enters its program. `None` for every
     /// other one, which gets its entry from `thread_start`.
     pub first_entry: Option<UserEntry>,
-    /// Its index in the scheduler (matches `place.index()` while live).
+    /// The index of its place. Tests read it after the thread has stopped.
+    #[cfg(feature = "qemu-test")]
     pub slot: usize,
     /// Its generational place in the scheduler, until it stops.
     pub place: ThreadPlace,
@@ -1667,7 +1669,10 @@ fn finalize(object: Object, completion: Option<ObjectId>) -> Option<DetachedQueu
         Object::Memory(memory) => drop(memory),
         // The last handle to an open description or directory is gone.
         Object::File(file) => {
-            assert!(file.turn_owner.is_none(), "an owned file turn lost its pin");
+            assert!(
+                file.turn_owner == ThreadPlace::NONE && file.turn_waiters.is_empty(),
+                "an owned file turn lost its pin"
+            );
             close_file(&file.description);
         }
         Object::Directory(node) => filesystem::close(node),

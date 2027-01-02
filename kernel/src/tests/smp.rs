@@ -204,7 +204,7 @@ fn migrate(checks: &mut Checks) {
             .expect("release");
         }
         clock::advance_to(deadline);
-        scheduler::wake(scheduler::ThreadSet::only(program.slot));
+        scheduler::wake_slot(program.slot);
         crate::arch::nudge(next);
         if round < 32 {
             deadline = parked(&program, deadline);

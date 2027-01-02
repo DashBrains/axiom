@@ -3,10 +3,10 @@
 //!
 //! Both the kernel thread and the secondary idle contexts use [`IdleMask`].
 
-use cpu_state::{CpuIndex, IdleMask, Left, Steps};
+use cpu_state::{CpuIndex, IdleMask, Left, Steps, ThreadPlace};
 
+use super::Scheduler;
 use super::switch::{self, Leave, Switch};
-use super::{Scheduler, ThreadSet};
 use crate::objects::reaper;
 use crate::{arch, console, synchronization};
 
@@ -22,26 +22,31 @@ pub(super) struct Wake {
 }
 
 impl Wake {
+    #[inline]
     #[cfg(not(feature = "smp-user-hooks"))]
-    pub(super) fn for_threads(_: &Scheduler, threads: ThreadSet) -> Self {
+    pub(super) const fn for_place(_: &Scheduler, place: ThreadPlace) -> Self {
         Self {
-            any: threads.len() as usize,
+            any: place.is_user() as usize,
         }
     }
 
+    #[inline]
     #[cfg(feature = "smp-user-hooks")]
-    pub(super) fn for_threads(scheduler: &Scheduler, threads: ThreadSet) -> Self {
-        let mut wake = Self {
-            any: threads.len() as usize,
-            placed: 0,
-        };
-        for slot in threads.slots() {
-            if let Some(cpu) = scheduler.inner(slot).and_then(|inner| inner.placement) {
-                wake.placed |= 1 << cpu.get();
-                wake.any -= 1;
-            }
+    pub(super) fn for_place(scheduler: &Scheduler, place: ThreadPlace) -> Self {
+        if !place.is_user() {
+            return Self { any: 0, placed: 0 };
         }
-        wake
+        if let Some(cpu) = scheduler
+            .inner(place.index())
+            .and_then(|inner| inner.placement)
+        {
+            Self {
+                any: 0,
+                placed: 1 << cpu.get(),
+            }
+        } else {
+            Self { any: 1, placed: 0 }
+        }
     }
 
     pub(super) const fn from_counts(
@@ -222,9 +227,9 @@ pub(crate) fn work_while_waiting() {
 }
 
 /// Waits for handover. On an idle CPU a tick opens another turn of work.
-pub(crate) fn kernel_wait_for_disk(slot: usize) {
+pub(crate) fn kernel_wait_for_disk(place: ThreadPlace) {
     synchronization::assert_no_lock("the kernel thread waits for the disk");
-    let owns = || crate::filesystem::turn::owns_disk(slot);
+    let owns = || crate::filesystem::turn::owns_disk(place);
     while !owns() {
         work_while_waiting();
         arch::disable_interrupts();

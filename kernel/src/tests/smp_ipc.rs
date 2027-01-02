@@ -20,7 +20,7 @@ use cpu_state::{CpuIndex, MAX_CPUS, PerCpu};
 use crate::arch::testing::programs::Program;
 use crate::arch::{self, testing};
 use crate::process::usermode::UserContext;
-use crate::scheduler::{self, Block, ThreadEnd, ThreadSet, ThreadState, task};
+use crate::scheduler::{self, Block, ThreadEnd, ThreadState, task};
 use crate::synchronization::{Lock, LockName};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{registrations, resources, warm_up};
@@ -370,7 +370,7 @@ fn turn() {
 }
 
 fn wake(slot: usize) {
-    scheduler::wake(ThreadSet::only(slot));
+    scheduler::wake_slot(slot);
 }
 
 /// A thread leaves the CPU while something happens to it.
@@ -697,11 +697,8 @@ fn three_threads_at_once(c: &mut Checks, slots: [usize; 3]) {
     for cpu in others() {
         scheduler::idle_mask().set(cpu);
     }
-    let mut threads = ThreadSet::EMPTY;
-    for slot in slots {
-        threads.insert(slot);
-    }
-    scheduler::wake(threads);
+    let places = slots.map(|slot| scheduler::place_of(slot).expect("a parked thread has a place"));
+    scheduler::wake_places(&places);
     let nudged = others().filter(|&cpu| count(NUDGES.get(cpu)) == 1).count();
     // The last steps of the threads must find no idle CPU.
     reset();

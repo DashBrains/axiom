@@ -22,7 +22,6 @@ use super::{
 use crate::console::InputClaim;
 use crate::ipc::{BoundEnd, NativeBinding, calls::allocate_one};
 use crate::memory::heap;
-use crate::scheduler::ThreadSet;
 use crate::synchronization::{Lock, LockName};
 
 pub(crate) type HandleControl = Arc<Lock<HandleState>, ControlAllocator>;
@@ -37,8 +36,6 @@ pub(crate) type ReplySlots = [Option<Handle>; abi::channel::MESSAGE_HANDLES];
 
 pub(crate) struct ProcessLocal {
     pub(crate) threads: [Option<ObjectId>; PROCESS_THREADS],
-    /// The live slots that may wait for a handle change. Word waits are excluded at wake time.
-    pub(crate) live: ThreadSet,
     input_claim: Option<InputClaim>,
     /// One cleanup registration per member with a committed call.
     replies: Box<[Option<ReplySlots>]>,
@@ -64,7 +61,7 @@ impl ProcessLocal {
             .unwrap_or_else(|| panic!("a call lost its process membership"))
     }
 
-    pub(crate) fn forget(&mut self, thread: ObjectId, slot: Option<usize>) -> bool {
+    pub(crate) fn forget(&mut self, thread: ObjectId) -> bool {
         let Some((place, member)) = self
             .threads
             .iter_mut()
@@ -78,9 +75,6 @@ impl ProcessLocal {
             "stopped inside a call"
         );
         *member = None;
-        if let Some(slot) = slot {
-            self.live.remove(slot);
-        }
         true
     }
 }
@@ -145,7 +139,6 @@ impl HandleState {
                 ended: false,
                 local: ProcessLocal {
                     threads: [None; PROCESS_THREADS],
-                    live: ThreadSet::EMPTY,
                     input_claim: None,
                     replies,
                 },

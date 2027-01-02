@@ -23,6 +23,72 @@ One-vCPU release TCG measured 3,369 instructions for the 32-byte pair
 18,654 to 18,837 instructions (0.98%). The longest measured 8 KiB Pair
 hold was 3,058 instructions. Local replies and parks are unstarted.
 
+## M45 step 10a, part 2c-1a. Intrusive disk turns and removal of non-channel thread masks
+
+Complete. File and disk turns now use intrusive non-allocating FIFO `WaitList`
+queues (`File::turn_waiters` and `filesystem::turn::Waiters::disk`, backed by
+each user slot's prepaid `wait_links[0]` and one static link in `KernelSlot`
+for `ThreadPlace::KERNEL`), replacing the fixed `[Option<Waiter>; USER_THREADS + 1]`
+array. Every turn owner and waiter is identified by generational `ThreadPlace`
+(`DISK_OWNER: AtomicU64`, `File::turn_owner: ThreadPlace`,
+`Block::CleanupTurn { place }`, `owns_disk(ThreadPlace)`, and
+`kernel_wait_for_disk(ThreadPlace)`). Handover skips non-cleanup waiters that
+are already marked to stop (waking them without transferring ownership), while
+a waiter marked after handover passes the turn on under `OBJECTS` so the turn
+is neither lost nor given twice. Remaining non-channel `ThreadSet` uses are
+removed: `ProcessLocal::live` is deleted and `process::live_threads` derives
+generational `LiveThreads` (`<= 16` places) from `ProcessLocal::threads`,
+`scheduler::set_ports` and `process::handles_changed` act on `ThreadPlace`
+slices, `idle::Wake::for_threads` becomes `Wake::for_place`, single-thread
+test wakes use `scheduler::wake_slot`, and `KERNEL_STACKS_USED` / `TakenStacks`
+use a private 32-bit `StackMask` in `process/usermode.rs`. Channel waiters
+already use `WaitList` (object locks, step 6b), so `ThreadSet` and
+`scheduler::wake(ThreadSet)` are gone. No new dependency is added.
+
+- `kernel/src/filesystem/turn.rs`, `kernel/src/objects/mod.rs`,
+  `kernel/src/syscall/fs.rs`, and `kernel/src/devices/block.rs` migrate file
+  and disk turns to `WaitList` and generational `ThreadPlace`.
+- `kernel/src/scheduler/{wait_list,mod,idle,switch,thread_set}.rs` add the
+  kernel-thread link and `const ALLOW_KERNEL` helpers (`push_back_once`,
+  `remove_single`, `pop_front`) keeping user `WaitList` paths branch-free,
+  switch `set_ports` and `CleanupTurn` to `ThreadPlace`, replace
+  `Wake::for_threads` with `Wake::for_place`, and remove `thread_set.rs`.
+- `kernel/src/objects/{handles,ports}.rs` and
+  `kernel/src/process/{mod,usermode}.rs` remove `ProcessLocal::live`, add
+  `LiveThreads` and `StackMask`, and move `handles_changed` (`#[inline(never)]`)
+  and `ports::publish` to `ThreadPlace`.
+- `kernel/src/tests/smp_files.rs`, `tools/test-serial.sh`, and 8 other test
+  files update single-thread wakes and live-thread queries and add checks for
+  4-thread multi-CPU disk-turn FIFO order, remote-CPU marked waiters, and
+  handover skipping an already-marked waiter (`smp-files` 30 to 32 checks,
+  `smp-files-2` 3 to 5 checks).
+- `docs/invariants.md` (A6, S7, V5) records the intrusive turn queues,
+  `LiveThreads`, and `StackMask`.
+
+Verification (`AXIOM_NET_PORT=50471 CARGO_INCREMENTAL=0`, debug without
+`CARGO_PROFILE_DEV_DEBUG`): `tools/ci.sh checks` passed (boot archive SHA-256
+`bc4e01c98cdbb4166f1733bc70ddee9eec40823d867bda660f909386816a7fad`); debug
+(default debug info) passed all 32 cases (`smp smp-ipc smp-holds threads futex
+waitset timers stop serial-input udev-reset udev-set udev-stop udev-negative
+udev-restart udev-driver fault-wait tickets tickets-stop jobs-root
+linux-applets smp-files services mem-objects msg msg-call limits delegate-spawn
+exceptions fs fat disk fat-write`), and `--release` passed all 27 cases.
+Default-debug static stack peaks on `test-stop` keep >= 1,024 B free:
+`channel_call` 15,352 B (1,032 B free), `SPAWN` 15,288 B (1,096 B free), and
+`address_space_map` 11,840 B (4,544 B free). Matched 1-vCPU `-icount` release
+medians (4,096 samples vs part 2b-1b): `empty-call-1` 181 (181),
+`message-round-trip-1` 18,983 (19,031, -0.25%), `switch-1` 7,091 (7,091, 0.0%),
+`futex-wake-1` 785 (785, 0.0%). A deliberate defect omitting the marked-waiter
+skip in `Waiters::hand_over` failed `smp-files` deterministically at
+`handover skips a waiter already marked to stop` (`(true, false) != (false, true)`).
+
+Known limitations: the scheduler slot cap stays at 32 and word wakes and
+mapping ends still run in a single hold (bounded-part word wakes and `end_in`
+follow in part 2c-1b; raising the slot cap to 1,024 follows in part 2c-2).
+
+Next milestone: M45 step 10a, part 2c-1b (bounded-part word wakes and mapping
+ends), not started.
+
 ## M45 step 10a, part 2b-1b. Intrusive word waiter lists and removal of scheduler::members
 
 Complete. Address-space and memory-object word waiters now use the intrusive

@@ -23,7 +23,7 @@ use crate::filesystem::turn::{Target, Turn, owns_disk};
 use crate::objects::{self, with_objects};
 use crate::process;
 use crate::scheduler::task::Executor;
-use crate::scheduler::{self, Block, ThreadEnd, ThreadState};
+use crate::scheduler::{self, Block, ThreadEnd, ThreadPlace, ThreadState};
 use crate::synchronization::{Lock, LockName};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -129,6 +129,7 @@ pub(super) fn run() {
 
     shared_writes(&mut checks);
     if parallel() {
+        parallel_fifo(&mut checks);
         checks
             .check("the writers return their file and process resources")
             .equals(resources(), before);
@@ -139,6 +140,7 @@ pub(super) fn run() {
     marked_write(&mut checks);
     closed_base(&mut checks);
     fifo(&mut checks);
+    marked_waiter_skipped(&mut checks);
     marked_closers(&mut checks);
     open_slots(&mut checks);
     marked_changes(&mut checks);
@@ -376,7 +378,7 @@ static DISK_WAKES: AtomicUsize = AtomicUsize::new(0);
 /// Counts only the notification from the selected disk owner to the kernel thread.
 pub(crate) fn has_kernel_work() {
     if scheduler::current_slot() == DISK_WAKE_FROM.load(Ordering::Relaxed)
-        && owns_disk(scheduler::USER_THREADS)
+        && owns_disk(ThreadPlace::KERNEL)
     {
         DISK_WAKES.fetch_add(1, Ordering::Relaxed);
     }
@@ -384,6 +386,107 @@ pub(crate) fn has_kernel_work() {
 
 fn order(n: usize) {
     assert_eq!(ORDER.fetch_add(1, Ordering::Relaxed), n, "disk turn order");
+}
+
+fn parallel_fifo(c: &mut Checks) {
+    let (mut p, root) = proxy();
+    let targets = [cpu(1), cpu(2), cpu(3), cpu(1)];
+    let mut waiters: alloc::vec::Vec<_> = targets
+        .into_iter()
+        .map(|target| {
+            let (sibling, placement) = p.sibling_on_cpu(target);
+            spin_until(|| scheduler::claimed_on(sibling.slot) == Some(target));
+            (sibling, placement)
+        })
+        .collect();
+    ORDER.store(0, Ordering::Relaxed);
+    let disk = Turn::take(Target::Disk).expect("kernel disk turn");
+    for (n, (waiter, _)) in waiters.iter_mut().enumerate() {
+        on(Point::DiskAcquired, waiter.slot, move || order(n));
+        waiter.post(syscall::SYNC, sync_args(root));
+        blocked(waiter.slot, Block::Turn);
+    }
+    drop(disk);
+    turns(|| waiters.iter().all(|(waiter, _)| waiter.is_done()));
+    let results: alloc::vec::Vec<_> = waiters.iter_mut().map(|(w, _)| w.finish()).collect();
+    c.check("four waiters across three CPUs take the disk turn in FIFO order")
+        .equals(
+            (ORDER.load(Ordering::Relaxed), results),
+            (4, alloc::vec![Ok(0); 4]),
+        );
+
+    // A waiter on another CPU marked while queued stops without losing or duplicating the turn.
+    ORDER.store(0, Ordering::Relaxed);
+    let disk = Turn::take(Target::Disk).expect("kernel disk turn");
+    let Some((victim, _)) = waiters.get(1) else {
+        panic!("second waiter");
+    };
+    let victim_slot = victim.slot;
+    let mut seq = 0usize;
+    for (idx, (waiter, _)) in waiters.iter_mut().enumerate() {
+        if idx != 1 {
+            let expected = seq;
+            seq += 1;
+            on(Point::DiskAcquired, waiter.slot, move || order(expected));
+        }
+        waiter.post(syscall::SYNC, sync_args(root));
+        blocked(waiter.slot, Block::Turn);
+    }
+    mark(victim_slot);
+    drop(disk);
+    turns(|| {
+        has_stopped(victim_slot)
+            && waiters
+                .iter()
+                .enumerate()
+                .all(|(idx, (w, _))| idx == 1 || w.is_done())
+    });
+    let live_results: alloc::vec::Vec<_> = waiters
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(idx, (w, _))| (idx != 1).then(|| w.finish()))
+        .collect();
+    c.check("a waiter marked on another CPU leaves the rest in FIFO order")
+        .equals(
+            (ORDER.load(Ordering::Relaxed), live_results),
+            (3, alloc::vec![Ok(0); 3]),
+        );
+}
+
+fn marked_waiter_skipped(c: &mut Checks) {
+    let (mut p, root) = proxy();
+    let mut queued = [p.sibling(), p.sibling(), p.sibling()];
+    let slots = queued.each_ref().map(|waiter| waiter.slot);
+    let [first_slot, second_slot, third_slot] = slots;
+    let first_place = scheduler::place_of(first_slot).expect("first place");
+    let second_place = scheduler::place_of(second_slot).expect("second place");
+    ORDER.store(0, Ordering::Relaxed);
+    on(Point::DiskAcquired, second_slot, || order(0));
+    on(Point::DiskAcquired, third_slot, || order(1));
+
+    let handed_to = with_timer_stopped(|| {
+        let disk = Turn::take(Target::Disk).expect("kernel disk turn");
+        for waiter in &mut queued {
+            waiter.post(syscall::SYNC, sync_args(root));
+            blocked(waiter.slot, Block::Turn);
+        }
+        mark(first_slot);
+        drop(disk);
+        (owns_disk(first_place), owns_disk(second_place))
+    });
+    let [first, second, third] = &mut queued;
+    c.check("handover skips a waiter already marked to stop")
+        .equals(handed_to, (false, true));
+    turns(|| has_stopped(first.slot) && second.is_done() && third.is_done());
+    c.check("waiters behind a skipped waiter keep FIFO order")
+        .equals(
+            (
+                ORDER.load(Ordering::Relaxed),
+                second.finish(),
+                third.finish(),
+            ),
+            (2, Ok(0), Ok(0)),
+        );
 }
 
 fn fifo(c: &mut Checks) {
@@ -400,11 +503,12 @@ fn fifo(c: &mut Checks) {
     let mut queued = [p.sibling(), p.sibling(), p.sibling()];
     let kernel = scheduler::current_slot();
     let first = queued.first().expect("first waiter").slot;
+    let first_place = scheduler::place_of(first).expect("first waiter place");
     ORDER.store(0, Ordering::Relaxed);
     hold_at(Point::DiskAcquired, owner.slot);
     on(Point::DiskReleased, owner.slot, move || {
         assert!(
-            owns_disk(first),
+            owns_disk(first_place),
             "handover must already have installed the first waiter"
         );
         mark(first);
@@ -472,8 +576,9 @@ fn marked_closers(c: &mut Checks) {
         if index == 0 {
             on(Point::DiskQueued, slot, move || mark(slot));
         }
+        let place = scheduler::place_of(slot).expect("closer place");
         closer.post(syscall::CLOSE, [raw(file.expect("a handle")), 0, 0, 0, 0]);
-        blocked(slot, Block::CleanupTurn { slot });
+        blocked(slot, Block::CleanupTurn { place });
         if index != 0 {
             mark(slot);
         }
@@ -915,7 +1020,7 @@ fn reboot_with_writes(mut c: Checks) -> ! {
     on(Point::BeforeReset, kernel, move || {
         c.check("reboot keeps the turn with a write still queued")
             .equals(
-                (owns_disk(kernel), scheduler::state(late_slot)),
+                (owns_disk(ThreadPlace::KERNEL), scheduler::state(late_slot)),
                 (true, ThreadState::Blocked(Block::Turn)),
             );
         c.finish();
