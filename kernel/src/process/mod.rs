@@ -1049,6 +1049,7 @@ fn allocate_thread(
             waiters: WaitList::EMPTY,
             watchers: Watchers::EMPTY,
             word: None,
+            releases: reaper::WorkItem::default(),
         }],
     ))
 }

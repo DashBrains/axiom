@@ -49,23 +49,10 @@ pub(crate) fn before_wait_set_free(
     }
 }
 
-/// Counts the actual queue allocations at the fixture's release checkpoints.
-pub(crate) fn before_queue_link(queue: &DetachedQueue, pending: Option<&DetachedQueue>) {
-    if WATCH_QUEUES.load(Ordering::Relaxed) {
-        assert_recount(PrivateBacking {
-            detached_queues: [Some(queue), pending],
-            ..PrivateBacking::default()
-        });
-    }
-}
-
 pub(crate) fn before_queue_release(queue: &DetachedQueue) {
     if WATCH_QUEUES.load(Ordering::Relaxed) {
         let (detached_queue_bytes, _, _) = queue.chain_backing();
-        assert_recount(PrivateBacking {
-            detached_queues: [Some(queue), None],
-            ..PrivateBacking::default()
-        });
+        assert_recount(PrivateBacking::default());
         MAX_QUEUE_BYTES.fetch_max(detached_queue_bytes, Ordering::Relaxed);
         if detached_queue_bytes == WATCH_NATIVE_CHAIN.load(Ordering::Relaxed) {
             let older = ObjectId::from_raw(OLDER_REFERENCE.load(Ordering::Relaxed));
@@ -101,7 +88,11 @@ pub(crate) fn before_root_free(root: u64, mappings: &mapping_table::MappingTable
 
 pub(super) fn run() {
     let baseline = assert_recount(PrivateBacking::default());
-    let heap = memory::stats().expect("memory stats").heap_used;
+    let heap = || {
+        memory::stats().expect("memory stats").heap_used
+            - with_objects(|arena, _| arena.queue_recount.registry_bytes())
+    };
+    let initial_heap = heap();
     let mut checks = Checks::new("jobs-root");
 
     detached_queues(&mut checks, baseline);
@@ -194,11 +185,8 @@ pub(super) fn run() {
     checks
         .check("detached address space counts until its record is reusable")
         .equals(
-            (
-                assert_recount(PrivateBacking::default()),
-                memory::stats().expect("memory stats").heap_used,
-            ),
-            (baseline, heap),
+            (assert_recount(PrivateBacking::default()), heap()),
+            (baseline, initial_heap),
         );
     let baseline = shared_pages(&mut checks, baseline);
     canceled_creation(&mut checks, baseline);

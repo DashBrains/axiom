@@ -4,16 +4,28 @@
 
 #[cfg(feature = "test-smp")]
 use core::sync::atomic::AtomicBool;
-#[cfg(any(feature = "test-smp", feature = "test-smp-ipc"))]
+#[cfg(any(
+    feature = "test-smp",
+    feature = "test-smp-ipc",
+    feature = "test-smp-files"
+))]
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use cpu_state::CpuIndex;
 
-#[cfg(any(feature = "test-smp", feature = "test-smp-ipc"))]
+#[cfg(any(
+    feature = "test-smp",
+    feature = "test-smp-ipc",
+    feature = "test-smp-files"
+))]
 use crate::arch;
 use crate::scheduler;
 
-#[cfg(any(feature = "test-smp", feature = "test-smp-ipc"))]
+#[cfg(any(
+    feature = "test-smp",
+    feature = "test-smp-ipc",
+    feature = "test-smp-files"
+))]
 static MASK_TIMER: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "test-smp")]
 static WAKE_EXECUTOR: AtomicBool = AtomicBool::new(false);
@@ -59,7 +71,11 @@ pub(super) fn spin_until(mut done: impl FnMut() -> bool) {
     }
 }
 
-#[cfg(any(feature = "test-smp", feature = "test-smp-ipc"))]
+#[cfg(any(
+    feature = "test-smp",
+    feature = "test-smp-ipc",
+    feature = "test-smp-files"
+))]
 pub(super) fn mask_timer(cpu: CpuIndex) {
     assert_ne!(cpu, CpuIndex::BOOT);
     MASK_TIMER.store(cpu.get() + 1, Ordering::Release);
@@ -67,12 +83,20 @@ pub(super) fn mask_timer(cpu: CpuIndex) {
     spin_until(|| MASK_TIMER.load(Ordering::Acquire) == 0);
 }
 
-#[cfg(any(feature = "test-smp", feature = "test-smp-ipc"))]
+#[cfg(any(
+    feature = "test-smp",
+    feature = "test-smp-ipc",
+    feature = "test-smp-files"
+))]
 pub(crate) fn timer_command_pending(cpu: CpuIndex) -> bool {
     MASK_TIMER.load(Ordering::Acquire) == cpu.get() + 1
 }
 
-#[cfg(any(feature = "test-smp", feature = "test-smp-ipc"))]
+#[cfg(any(
+    feature = "test-smp",
+    feature = "test-smp-ipc",
+    feature = "test-smp-files"
+))]
 pub(crate) fn timer_stopped() {
     MASK_TIMER.store(0, Ordering::Release);
 }

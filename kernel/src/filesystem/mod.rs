@@ -289,7 +289,11 @@ pub(crate) fn open_root() -> Result<NodeId, AxiomError> {
 
 /// Drops the pin of a destroyed `File` or `Directory` object (O3).
 pub(crate) fn close(node: NodeId) {
-    let _turn = Turn::cleanup();
+    let turn = Turn::cleanup();
+    close_in(&turn, node);
+}
+
+pub(crate) fn close_in(_turn: &Turn, node: NodeId) {
     FS.with(|fs| {
         if let Some(fs) = fs.as_mut() {
             fs.close(node);
@@ -300,7 +304,11 @@ pub(crate) fn close(node: NodeId) {
 /// Drops the pin of a destroyed open-file description. If anything was
 /// written through it, syncs the volume holding the file.
 pub(crate) fn close_file(description: &OpenFile) -> Result<(), AxiomError> {
-    let _turn = Turn::cleanup();
+    let turn = Turn::cleanup();
+    close_file_in(&turn, description)
+}
+
+pub(crate) fn close_file_in(_turn: &Turn, description: &OpenFile) -> Result<(), AxiomError> {
     on_disk(|fs| {
         let node = description.node();
         fs.close(node);

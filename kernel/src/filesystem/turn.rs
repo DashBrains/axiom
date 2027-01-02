@@ -77,7 +77,7 @@ impl Waiters {
         }
 
         set_owner(arena, target, next);
-        if next == ThreadPlace::KERNEL {
+        if next == ThreadPlace::KERNEL || next == scheduler::REAPER_DISK {
             if let Some(slice) = marked.get(..count).filter(|slice| !slice.is_empty()) {
                 scheduler::wake_places(slice);
             }
@@ -123,6 +123,31 @@ pub(crate) fn owns_disk(place: ThreadPlace) -> bool {
     place != ThreadPlace::NONE && DISK_OWNER.load(Ordering::Acquire) == place.to_raw()
 }
 
+pub(crate) fn reaper_granted() -> bool {
+    owns_disk(scheduler::REAPER_DISK)
+}
+
+/// Joins the same FIFO as file calls, using the reaper's prepaid node.
+pub(crate) fn request_reaper() {
+    let _queued = objects::with_turns(|arena, waiters| {
+        if owner(arena, Target::Disk) == ThreadPlace::NONE {
+            set_owner(arena, Target::Disk, scheduler::REAPER_DISK);
+            false
+        } else {
+            waiters.register(arena, (Target::Disk, scheduler::REAPER_DISK, true));
+            true
+        }
+    });
+    #[cfg(feature = "test-smp-files")]
+    if _queued {
+        crate::tests::smp_files::at(crate::tests::smp_files::Point::DiskQueued);
+    }
+    #[cfg(feature = "test-udev-reset")]
+    if _queued {
+        crate::tests::devices::reset::kernel_disk_queued();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Wait {
     Call,
@@ -155,6 +180,18 @@ impl Turn {
             panic!("cleanup turn was cancelled");
         };
         turn
+    }
+
+    pub(crate) fn take_reaper() -> Self {
+        assert!(scheduler::is_kernel_thread() && reaper_granted());
+        objects::with_turns(|arena, _| set_owner(arena, Target::Disk, ThreadPlace::KERNEL));
+        #[cfg(feature = "test-smp-files")]
+        crate::tests::smp_files::at(crate::tests::smp_files::Point::DiskAcquired);
+        Self {
+            target: Target::Disk,
+            place: ThreadPlace::KERNEL,
+            local: PhantomData,
+        }
     }
 
     fn wait(target: Target, wait: Wait) -> Option<Self> {

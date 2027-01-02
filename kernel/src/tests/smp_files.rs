@@ -19,7 +19,7 @@ use crate::arch::paging::PageChange;
 use crate::arch::testing::{apic_id, with_timer_stopped};
 use crate::console::{self, shell::ShellTask};
 use crate::filesystem;
-use crate::filesystem::turn::{Target, Turn, owns_disk};
+use crate::filesystem::turn::{Target, Turn, owns_disk, reaper_granted};
 use crate::objects::{self, with_objects};
 use crate::process;
 use crate::scheduler::task::Executor;
@@ -130,6 +130,10 @@ pub(super) fn run() {
     shared_writes(&mut checks);
     if parallel() {
         parallel_fifo(&mut checks);
+        for index in 1..=3 {
+            super::smp_fixture::mask_timer(cpu(index));
+        }
+        nested_file_waits_for_disk(&mut checks);
         checks
             .check("the writers return their file and process resources")
             .equals(resources(), before);
@@ -378,7 +382,7 @@ static DISK_WAKES: AtomicUsize = AtomicUsize::new(0);
 /// Counts only the notification from the selected disk owner to the kernel thread.
 pub(crate) fn has_kernel_work() {
     if scheduler::current_slot() == DISK_WAKE_FROM.load(Ordering::Relaxed)
-        && owns_disk(ThreadPlace::KERNEL)
+        && (owns_disk(ThreadPlace::KERNEL) || reaper_granted())
     {
         DISK_WAKES.fetch_add(1, Ordering::Relaxed);
     }
@@ -936,10 +940,18 @@ fn restarted_growth(c: &mut Checks) {
     other.unlink(other_root, name).expect("remove fixture");
 }
 
+static SHELL_WAIT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn before_halt() {
+    if scheduler::is_kernel_thread() && SHELL_WAIT.swap(false, Ordering::Relaxed) {
+        let_go();
+    }
+}
+
 static WATCH_DISK_RELEASE: AtomicBool = AtomicBool::new(false);
 static DEFERRED_DISK_RELEASE: AtomicBool = AtomicBool::new(false);
 
-/// Records that the reaper put a disk-dependent step back on its queue.
+/// Records that the reaper joined the FIFO for a disk-dependent step.
 pub(crate) fn deferred_disk_release() {
     if WATCH_DISK_RELEASE.load(Ordering::Relaxed) {
         DEFERRED_DISK_RELEASE.store(true, Ordering::Relaxed);
@@ -971,28 +983,46 @@ fn nested_file_waits_for_disk(c: &mut Checks) {
     .expect("queue the reader");
 
     let (mut owner, owner_root) = proxy();
-    let kernel = scheduler::current_slot();
-    DEFERRED_DISK_RELEASE.store(false, Ordering::Relaxed);
-    HELD.store(false, Ordering::Relaxed);
-    on(Point::DiskAcquired, owner.slot(), || {
-        HELD.store(true, Ordering::Relaxed);
-        turns(|| DEFERRED_DISK_RELEASE.load(Ordering::Relaxed));
-        let_go();
+    let _placed = parallel().then(|| {
+        [
+            Placement::new(owner.slot(), cpu(1)),
+            Placement::new(ending.slot(), cpu(2)),
+        ]
     });
+    DEFERRED_DISK_RELEASE.store(false, Ordering::Relaxed);
+    WATCH_DISK_RELEASE.store(true, Ordering::Relaxed);
+    hold_at(Point::DiskAcquired, owner.slot());
     owner.post(syscall::SYNC, sync_args(owner_root));
     turns(|| HELD.load(Ordering::Relaxed));
-    on(Point::DiskQueued, kernel, || {
-        WATCH_DISK_RELEASE.store(true, Ordering::Relaxed);
-    });
     ending.post(syscall::EXIT, [0; 5]);
-    let disk = Turn::take(Target::Disk).expect("kernel disk turn");
+    assert!(settles(|| DEFERRED_DISK_RELEASE.load(Ordering::Relaxed)));
     WATCH_DISK_RELEASE.store(false, Ordering::Relaxed);
-    drop(disk);
+    if parallel() {
+        on(Point::DiskQueued, scheduler::current_slot(), || {
+            SHELL_WAIT.store(true, Ordering::Relaxed)
+        });
+        with_timer_stopped(|| {
+            drop(Turn::take(Target::Disk).expect("shell turn behind the reaper"))
+        });
+        assert!(!SHELL_WAIT.load(Ordering::Relaxed));
+        assert_eq!(owner.finish(), Ok(0));
+        c.pass("the halted shell runs the granted reaper close before taking its turn");
+        return;
+    }
+
+    let (mut fast, _) = super::msg::current(&[]);
+    let fast_id = process_id(&fast);
+    fast.post(syscall::EXIT, [0; 5]);
+    assert_eq!(fast.end(), process::UserReturn::Exited(0));
+    drop(fast);
+    assert!(!process::is_live(fast_id));
+    assert_eq!(process::try_wait(ending.process()), Ok(None));
+    let_go();
     assert_eq!(owner.finish(), Ok(0));
     assert!(settles(
         || process::try_wait(ending.process()).is_ok_and(|state| state.is_some())
     ));
-    c.pass("the reaper defers a disk file carried inside two queues");
+    c.pass("an empty process is gone while a nested queue waits for the disk");
 }
 
 fn reboot_with_writes(mut c: Checks) -> ! {

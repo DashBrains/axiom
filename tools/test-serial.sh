@@ -1677,7 +1677,7 @@ check_case() {
         smp-files | smp-files-2)
             local checks=32
             if [[ "$session" == smp-files-2 ]]; then
-                checks=5
+                checks=6
             fi
             expect_status 0
             expect_lines 'KERNEL PANIC' 0
@@ -1691,8 +1691,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
             expect_lines '^smp-holds: written after the end$' 1
-            expect_lines '^smp-holds: .* ok$' 27
-            expect_lines '^test smp-holds: 27 checks passed$' 1
+            expect_lines '^smp-holds: .* ok$' 28
+            expect_lines '^test smp-holds: 28 checks passed$' 1
             ;;
         smp-ipc)
             expect_status "$status_success"
@@ -1703,8 +1703,8 @@ check_case() {
         smp-ipc-2)
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
-            expect_lines '^smp-ipc: .* ok$' 34
-            expect_lines '^test smp-ipc: 34 checks passed$' 1
+            expect_lines '^smp-ipc: .* ok$' 35
+            expect_lines '^test smp-ipc: 35 checks passed$' 1
             ;;
         smp-stress)
             expect_status "$status_success"

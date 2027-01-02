@@ -13,8 +13,9 @@ queue. Its charge ends when the heap can reuse the queue backing.
 
 The close or reaper step that takes a queue drives its release. Each linked
 record carries the teardown process, when present, for last-close dependencies.
-The synchronous driver keeps the chain locally. Detaching work needs no
-scheduler lookup. The queue must be empty when the driver frees it. The driver gives back the native payload buffers
+The driver keeps the chain locally until it finishes or sees its stop mark.
+Detaching work needs no scheduler lookup. The queue must be empty when the
+driver frees it. The driver gives back the native payload buffers
 first. It then takes references from the newest message and from the last
 handle of that message. Each reference is released in its own objects hold.
 A queue detached by that release goes ahead of the remaining references.
@@ -70,10 +71,26 @@ The native fixture wraps the ring and releases a payload with no handles.
 `smp-ipc` checks idle turns, the hint after one of two closed sets is reaped,
 and remote publication of stopped slots.
 
-The driver still drains its chain synchronously. Publishing all in-flight
-records for an independent recount, handing a marked driver's remaining
-work to the reaper, and deferring disk steps while other release work
-advances require a later change.
+## Handoff and disk turns
+
+A marked driver moves its remaining chain to its thread object under
+`OBJECTS`. It can stop and return its scheduler slot. The ready list holds
+a reference to the thread even if its last handle closes. The process
+waits for the chain before starting teardown. Queue records keep their
+original charges and completion links. In recount builds each detached
+backing is published under `OBJECTS` at detachment, including staged
+sends. The release hold stages payloads for freeing outside the lock before
+the next reference. The recount waits for the staged refunds. Ring restore
+and refund stay under `OBJECTS`.
+
+A ready job that releases the last file or directory reference leaves the
+pin on the disk FIFO. One prepaid waiter joins the existing turn order
+for its head and rejoins at the tail after each close. A shell wait uses
+its own waiter. The turn grant publishes and nudges the boot CPU. That
+grant gets one step in the reaper's six-way rotation, within five other
+steps even with 128 processes and 1,024 threads ready. Each visit to the
+ready queue advances one job. New arrivals cannot postpone the grant.
+Before the grant, earlier disk owners and waiters get their own turns.
 
 The queue charge follows [ADR 0048](0048-jobs-and-quotas.md) and
 [ADR 0067](0067-root-job-accounting.md). The reaper uses the idle protocol in

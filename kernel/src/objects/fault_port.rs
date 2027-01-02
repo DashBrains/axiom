@@ -780,7 +780,7 @@ pub(super) fn step(arena: &mut ObjectArena) -> Option<(Released, Option<FaultDia
                 port_mut(arena, id).unwrap_or_else(|| panic!("the reaper lost its fault port"));
             port.phase = Phase::Drained;
             conditions::changed(arena, id, Conditions::CLOSED);
-            Some((release_object(arena, id, None), None))
+            Some((release_object(arena, id, (None, None)), None))
         }
         Step::EndProcess(process) => {
             process::end(

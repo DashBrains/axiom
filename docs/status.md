@@ -1,5 +1,28 @@
 # Axiom status
 
+## M45 step 5c. Queue handoff and reaper disk turns
+
+Complete. A marked driver gives its detached queues to the reaper through
+its thread object. The process waits for that work before teardown.
+The reaper serves deferred closes in FIFO order through one prepaid disk
+waiter. Recount includes detached backing and payload in every state.
+
+Changed `kernel/Cargo.toml`, `kernel/src/arch/x86_64/cpu_start.rs`,
+`kernel/src/objects/{device,fault_port,jobs,mod,reaper}.rs`,
+`kernel/src/ipc/{mod,queue,recount}.rs`, `kernel/src/process/mod.rs`,
+`kernel/src/filesystem/{mod,turn}.rs`, `kernel/src/scheduler/{idle,mod,wait_list}.rs`,
+`kernel/src/tests/{hooks,jobs_root,msg,smp_files,smp_fixture,smp_holds,smp_ipc,smp_ipc/multi}.rs`,
+`tools/test-serial.sh`, `docs/{ARCHITECTURE,invariants,status}.md` and ADRs 0062 and 0070.
+No dependency was added. Per-job payer retirement is outside this step.
+
+Kernel Clippy passed with production and all test features. Debug
+`tools/test-serial.sh stop jobs-root smp-holds smp-ipc smp-files last-close
+delegate-end limits` passed 10 boots on port 50331. The three deliberate
+failures were caught. The deepest stack kept 1,096 bytes free.
+`mem-negative tickets tickets-stop exceptions udev-reset` passed too. With a
+fragmented kernel heap one release step holds `OBJECTS` for at most 68,047
+instructions and the handoff for 68,689, both below the limit of 250,000.
+
 ## M44 object locks, step 6i. Private word waits under Space
 
 Complete. Space owns private compare, registration and wake selection.

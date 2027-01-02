@@ -918,7 +918,7 @@ fn release_pin(address: pci::Address) -> bool {
     let released = with_objects(|arena, _| {
         registry::take_pin(address).map(|pin| {
             arena.give_back(pin.charge);
-            release_object(arena, pin.memory, None)
+            release_object(arena, pin.memory, (None, None))
         })
     });
     let Some(released) = released else {

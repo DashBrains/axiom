@@ -407,7 +407,6 @@ pub(crate) struct PrivateBacking<'a> {
     pub(crate) detached_roots: usize,
     pub(crate) pending_tables: u64,
     pub(crate) detached_ranges: usize,
-    pub(crate) detached_queues: [Option<&'a crate::ipc::DetachedQueue>; 2],
     pub(crate) detached_payload: Option<&'a crate::ipc::Payload>,
     pub(crate) detached_wait_set_bytes: usize,
     pub(crate) source_bytes: usize,
@@ -423,14 +422,8 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
     use super::{Object, PROCESS_BYTES, ThreadLife, fault_port};
     use crate::{memory, process::usermode, scheduler};
 
-    let known_queues = private
-        .detached_queues
-        .into_iter()
-        .flatten()
-        .map(|queue| queue.chain_backing().2)
-        .sum();
     let _stacks = usermode::RecountQuiet::close();
-    crate::ipc::recount::with_quiet(known_queues, |arena, kernel| {
+    crate::ipc::recount::with_quiet(|arena, kernel| {
         let occupied = arena.objects.live() + arena.objects.reserved_slots();
         let vacant = (arena.objects.capacity() - occupied) * ObjectArena::SLOT_BYTES;
         assert_eq!(
@@ -609,12 +602,8 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
         );
         let root_bytes = root_backing
             + (memory::to_usize(tables) - private.staged_roots) * memory::frame::FRAME_BYTES;
-        let mut detached_queue_bytes = 0;
-        for queue in private.detached_queues.into_iter().flatten() {
-            let (fixed, payload, _) = queue.chain_backing();
-            detached_queue_bytes += fixed;
-            ipc.payload += payload;
-        }
+        let (detached_queue_bytes, detached_payload) = arena.queue_recount.detached_bytes();
+        ipc.payload += detached_payload;
         assert_eq!(ipc_usage(), ipc, "IPC charge differs from live backing");
         let committed = committed
             .checked_add(Usage {
