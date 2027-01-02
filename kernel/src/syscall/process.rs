@@ -379,7 +379,7 @@ fn install_round(
         };
         output.write_part_in(&copy, (0, encoded));
     }
-    wake_moves(round, caller, (requests, &transfers, effects));
+    wake_moves(round, (requests, &transfers, effects));
     Ok(())
 }
 

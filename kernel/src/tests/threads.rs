@@ -912,7 +912,7 @@ pub(crate) fn after_end_batch(
 fn member_table(c: &mut Checks) {
     let mut p = current();
     let ((near, _), (call_end, _)) = (pair(&mut p, 64, 0), pair(&mut p, 64, 0));
-    let mut siblings: alloc::vec::Vec<_> = (0..19).map(|_| p.sibling()).collect();
+    let mut siblings: alloc::vec::Vec<_> = (0..35).map(|_| p.sibling()).collect();
     let record = CallRequest {
         request_bytes: DATA,
         reply_bytes: DATA + 64,
@@ -921,7 +921,12 @@ fn member_table(c: &mut Checks) {
         ..CallRequest::default()
     };
     p.write(PATH_B, &record.encode());
-    if let Some([waiter, caller]) = siblings.get_mut(17..19) {
+    p.write(DATA + 256, &0_u32.to_le_bytes());
+    if let Some([word_waiter, waiter, caller]) = siblings.get_mut(32..35) {
+        word_waiter.post(
+            syscall::ATOMIC_WAIT,
+            [DATA + 256, 0, abi::atomic::PRIVATE.into(), FOREVER, 0],
+        );
         waiter.post(
             syscall::OBJECT_WAIT,
             msg::wait_args(near, Conditions::READABLE, FOREVER),
@@ -930,20 +935,30 @@ fn member_table(c: &mut Checks) {
             syscall::CHANNEL_CALL,
             [raw(call_end), PATH_B, FOREVER, 0, 0],
         );
-        assert!(waits_in(waiter.slot, is_message) && waits_in(caller.slot, is_message));
+        assert!(
+            waits_in(word_waiter.slot, |b| matches!(b, Block::Word { .. }))
+                && waits_in(waiter.slot, is_message)
+                && waits_in(caller.slot, is_message)
+        );
+        let word_before = scheduler::switch_ins(word_waiter.slot);
         p.close(near).expect("close waited");
         p.close(call_end).expect("close called");
-        c.check("handles_changed and calls::revoke reach chunk-1 threads")
+        c.check("handles_changed and calls::revoke reach chunk-2 threads without waking words")
             .equals(
-                (waiter.finish(), caller.finish()),
+                (
+                    waiter.finish(),
+                    caller.finish(),
+                    scheduler::switch_ins(word_waiter.slot),
+                ),
                 (
                     Err(AxiomError::InvalidHandle),
                     Err(AxiomError::OutcomeUnknown),
+                    word_before,
                 ),
             );
     }
     p.post(syscall::EXIT, [0; 5]);
-    c.check("process::end stops 20 live threads across two chunks")
+    c.check("process::end stops 36 live threads (> 32) across three chunks")
         .equals(p.end(), UserReturn::Exited(0));
     drop(siblings);
 
@@ -969,11 +984,11 @@ fn member_table(c: &mut Checks) {
             && new_id != old_id;
         (
             reused,
-            state.local.reply_cleanup_at(index, old_id).is_none(),
+            state.local.reply_cleanup_at((index, old_id)).is_none(),
             !state
                 .local
                 .forget((index, old_id), objects::ThreadLife::Created),
-            state.local.reply_cleanup_at(index, new_id).is_some(),
+            state.local.reply_cleanup_at((index, new_id)).is_some(),
         )
     });
     c.check("a stale member index after slot reuse cannot touch the new owner")

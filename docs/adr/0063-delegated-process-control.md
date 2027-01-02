@@ -419,7 +419,7 @@ close of a changed file.
 | --- | --- | --- |
 | Processes that are not settled | 32 | Today the 32 threads imply it. A created process has no thread. The bound of 128 watchers for one object in ADR 0061 relies on it. |
 | Live registered roots | 128 | Starts at 32 slots and grows by doubling up to a temporary cap of 128 until jobs replace it (P7, ADR 0067). |
-| Threads | 32 system-wide, and up to 256 in a process | Chunked in 16-member blocks up to 256 per process until jobs add quotas; 32 live stacks system-wide until IPC counters widen. |
+| Threads | 1,024 system-wide, and up to 256 in a process | Chunked in 16-member blocks up to 256 per process and 1,024 dynamic kernel stacks system-wide until jobs add quotas. |
 | Handles per table | 1,024 | ADR 0068 |
 | Shared object slots | 2,048 | ADR 0067 |
 | Ranges per address space | 1,024 | Temporary cap until jobs replace it; bounds linear scans and shifts in one kernel lock hold (G3, ADR 0067). |

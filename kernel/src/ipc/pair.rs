@@ -78,7 +78,8 @@ pub(crate) struct End {
     pub(crate) writers: u32,
     pub(crate) closed: bool,
     pub(crate) queue: NativeQueue,
-    pub(crate) carries: u32,
+    pub(crate) holds: u16,
+    pub(crate) queued_in: u32,
     pub(crate) calls: Option<IpcRecord<Entries>>,
     waiters: Waiters,
     pub(crate) watched: bool,
@@ -120,18 +121,16 @@ impl End {
         self.reader && self.writers != 0
     }
 
-    pub(crate) fn queued_in(&self) -> u32 {
-        self.carries >> super::HOLD_BITS
+    pub(crate) const fn queued_in(&self) -> u32 {
+        self.queued_in
     }
 
     pub(crate) fn enter_queue(&mut self) {
-        self.carries += super::ONE_QUEUED;
+        self.queued_in += 1;
     }
 
     pub(super) fn leave_queue(&mut self) {
-        if self.carries >= super::ONE_QUEUED {
-            self.carries -= super::ONE_QUEUED;
-        }
+        self.queued_in = self.queued_in.saturating_sub(1);
     }
 
     pub(crate) fn push(&mut self, message: super::NativeMessage) {
@@ -141,12 +140,14 @@ impl End {
     }
 
     pub(crate) fn add_holds(&mut self, count: u16) {
-        let count = u32::from(count);
-        assert!(
-            (self.carries & super::HOLD_MASK) + count <= super::HOLD_MASK,
-            "endpoint grants fit their counter"
-        );
-        self.carries += count;
+        self.holds = self
+            .holds
+            .checked_add(count)
+            .unwrap_or_else(|| panic!("endpoint grants fit their counter"));
+    }
+
+    pub(crate) fn remove_holds(&mut self, count: u16) {
+        self.holds = self.holds.saturating_sub(count);
     }
 
     pub(super) fn withdraw(&mut self, readers: u32, writers: u32) {
@@ -186,7 +187,8 @@ impl Pair {
             writers: u32::from(rights.contains(Rights::WRITE)),
             closed: false,
             queue: NativeQueue::empty(),
-            carries: 0,
+            holds: 0,
+            queued_in: 0,
             calls: None,
             waiters: EMPTY_WAITERS,
             watched: false,

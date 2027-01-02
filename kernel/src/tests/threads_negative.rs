@@ -23,9 +23,7 @@ use crate::arch::testing::programs::Program;
 use crate::arch::user::{THREAD_SET_POINTER, ThreadStart};
 use crate::memory;
 use crate::objects::{self, PROCESS_THREADS};
-use crate::process::usermode::{
-    CODE_BASE, KERNEL_STACK_SLOTS, TakenStacks, TestStackPool, kernel_stacks_in_use,
-};
+use crate::process::usermode::{CODE_BASE, KERNEL_STACK_SLOTS, TakenStacks, kernel_stacks_in_use};
 use crate::tests::Counts;
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{Fillers, is_waiting, registrations, resources, turns_until, warm_up};
@@ -39,7 +37,7 @@ const KIND: AxiomError = AxiomError::WrongKind;
 const DENIED: AxiomError = AxiomError::AccessDenied;
 const FULL: AxiomError = AxiomError::OutOfMemory;
 const REFUSED: AxiomError = AxiomError::PageUnavailable;
-const _: () = assert!(PROCESS_THREADS == 256 && KERNEL_STACK_SLOTS == 32);
+const _: () = assert!(PROCESS_THREADS == 256 && KERNEL_STACK_SLOTS == 1024);
 
 /// A page that nothing is mapped at.
 const HOLE: u64 = user::WINDOW_START;
@@ -148,7 +146,6 @@ fn create(c: &mut Checks) {
 
     // With the first thread, 255 created ones are all that a process can have.
     let before = kernel_stacks_in_use();
-    let stacks = TestStackPool::new(PROCESS_THREADS);
     let mut created: Vec<_> = (1..PROCESS_THREADS)
         .map(|_| p.create_thread().expect("thread_create"))
         .collect();
@@ -177,7 +174,7 @@ fn create(c: &mut Checks) {
     for thread in created {
         p.close(thread).expect("close");
     }
-    drop((live, p, stacks));
+    drop((live, p));
     c.check("their slots are free with the process")
         .equals(kernel_stacks_in_use(), before - 1);
 
@@ -186,7 +183,7 @@ fn create(c: &mut Checks) {
     let last = p.create_thread();
     let all = kernel_stacks_in_use() as usize;
     let refused = p.create_thread();
-    c.check("32 threads exist in the system at once").equals(
+    c.check("1024 threads exist in the system at once").equals(
         (last.is_ok(), all, refused),
         (true, KERNEL_STACK_SLOTS, Err(FULL)),
     );

@@ -6,7 +6,7 @@ use object_arena::ObjectId;
 
 use super::{ACCESS, DraftSource, Input, Outputs, RequestDraft, buffers, stage_request};
 use crate::ipc::{Interest, NativeMessage, Transfer, calls};
-use crate::objects::CallCleanup;
+use crate::objects::{CallCleanup, MemberIndex};
 use crate::scheduler::{self, Block, RunningClaim};
 use crate::syscall::{
     messages::{
@@ -20,7 +20,7 @@ use crate::syscall::{
 pub(super) fn start(
     (caller, handle): (ObjectId, Handle),
     (pointer, deadline, output): (u64, u64, &mut Option<Outputs>),
-) -> Result<(ObjectId, Block), Fallback> {
+) -> Result<((MemberIndex, ObjectId), Block), Fallback> {
     #[cfg(any(feature = "test-ipc", feature = "test-netd", feature = "test-services"))]
     if crate::tests::call_commit_needs_arena(caller) {
         return Err(Fallback::Claim);
@@ -108,8 +108,12 @@ pub(super) fn start(
         panic!("validated call request lacks its ID");
     };
 
+    let member = (running.identity.member_index, thread);
     state.handles.lend_idle_reference(binding, thread);
-    let cleanup = state.local.reply_cleanup(thread);
+    let cleanup = state
+        .local
+        .reply_cleanup_at(member)
+        .unwrap_or_else(|| panic!("a call lost its process membership"));
     assert!(cleanup.is_none(), "thread already registered call cleanup");
     let cleanup = cleanup.insert(CallCleanup {
         call: record,
@@ -130,5 +134,5 @@ pub(super) fn start(
     #[cfg(feature = "test-smp-ipc")]
     pair.check_commit(ticket);
     *output = Some(reply);
-    Ok((thread, Block::Message { deadline }))
+    Ok((member, Block::Message { deadline }))
 }

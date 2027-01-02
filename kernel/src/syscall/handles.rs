@@ -32,7 +32,7 @@ pub(crate) fn close(process: ObjectId, handle: u64) -> Result<(), CallError> {
         |arena, reference| {
             let released = objects::release_taken(arena, reference, Some(process));
             process::with_handle_state(arena, process, |arena, state| {
-                process::handles_changed(arena, process, (&state.handles, &mut state.local));
+                process::handles_changed(arena, (&state.handles, &mut state.local));
                 Ok::<_, AxiomError>(())
             })
             .unwrap_or_else(|_| panic!("the closing caller lost its process"));
