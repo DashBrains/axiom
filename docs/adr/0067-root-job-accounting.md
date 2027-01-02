@@ -7,13 +7,16 @@
 implementation observes the storage of the existing kernel objects and
 execution records while admission still uses the existing checks.
 
-A single root job pays for every process and object. The x86-64 object
-arena holds its main ledger under `OBJECTS`. Charge tokens follow reservations, slots,
+The x86-64 object arena holds the inline root job and up to depth-8 child
+`Object::Job` records under `OBJECTS` (root charges take a direct depth-1 fast
+path). Charge tokens carry their payer `JobId` and follow reservations, slots,
 live records, and detached backing. The ledger prices live uses of pools
 and boxes from their Rust layouts and the mapped kernel stack size.
 The arithmetic library includes checked deltas for batches with shared
-ancestors. The caller owns the job store, and each committed charge carries one
-payer and amount. The kernel has one payer. It acquires backing for draft
+ancestors. Each child job charges its arena slot, boxed record, and 32-byte
+`IpcNode` to its parent, stays alive while any charge, child job, or process
+remains, and cascades empty ancestors upward iteratively when released. The
+kernel has one root payer for shared buckets and acquires backing for draft
 processes and roots after releasing the object lock.
 
 The kernel reserves the full layout of an arena slab in its own root job
@@ -53,7 +56,7 @@ bitmap selects the lowest available place. A slab remains installed to
 preserve generations and retirement. Its directory and bitmaps are part of the static arena.
 
 The heap also serves handle tables, boxed objects, queues and
-other subsystems. Each x86-64 arena slot uses 120 bytes, for 245,760
+other subsystems. Each x86-64 arena slot uses 128 bytes, for 262,144
 bytes across eight slabs. A 1,024-slot handle table uses 33,112 bytes
 including its directory, bookkeeping and 20,480-byte withdrawal index.
 Thirty-two full process tables and a kernel table use 1,092,696 bytes.
@@ -88,9 +91,11 @@ charge until its backing goes back to the heap.
 queue backing, including its release record. Detaching it leaves the
 same root charge with the allocation. The controlled queue fixture
 recounts the actual backing before and between reference releases.
-[ADR 0072](0072-ipc-root-accounting.md) adds a root counter for native
-payloads and call records. Their charge tokens can refund the counter
-without taking `OBJECTS`.
+[ADR 0072](0072-ipc-root-accounting.md) adds the root atomic counter for native
+payloads and call records. Non-root jobs add a lock-free `Arc<IpcNode>` chain
+updated per level by `fetch_add`/`fetch_sub` without taking `OBJECTS` and freed
+iteratively on drop. A concurrent `job_info` read can transiently see a child's
+IPC usage above its parent's while a charge or refund walks ancestors.
 
 Each wait set reserves and commits its boxed record together with the full
 exact capacity of its slot and timer arrays at creation. Adding, changing,

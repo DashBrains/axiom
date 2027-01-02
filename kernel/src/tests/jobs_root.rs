@@ -209,6 +209,7 @@ pub(super) fn run() {
     let after_roots = root_and_range_cross_old_limit(&mut checks, baseline);
     let after_slabs = scheduler_slab_growth_and_refusal(&mut checks, after_roots);
     member_chunk_charges(&mut checks, after_slabs);
+    job_tree(&mut checks, after_slabs);
     checks.finish();
 }
 
@@ -300,7 +301,7 @@ fn charge_outlives_backing(checks: &mut Checks) {
     }
 
     let seen = AtomicUsize::new(0);
-    let [charge] = IpcCharge::reserve([(IpcPayer, IpcUsage::payload(64))]).expect("a charge");
+    let [charge] = IpcCharge::reserve([(IpcPayer::ROOT, IpcUsage::payload(64))]).expect("a charge");
     drop(Charged {
         value: Backing(&seen),
         charge,
@@ -325,7 +326,7 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
             let (_, rights, child_id) = handles.resolve(child).expect("child identity");
             let payer = IpcPayer::of(arena, parent);
             let [payload, nested_payload] =
-                [(); 2].map(|()| Payload::allocate(payer, 32).expect("message payload"));
+                [(); 2].map(|()| Payload::allocate(payer.clone(), 32).expect("message payload"));
             arena
                 .retain(parent)
                 .expect("a writer reference keeps the parent alive");
@@ -463,10 +464,11 @@ fn pair_lifetime(checks: &mut Checks, baseline: Totals) {
                         leave_unread.then(|| arena.insert(Object::KernelTask).expect("dead carry"));
                     let live_carried =
                         leave_unread.then(|| arena.insert(Object::KernelTask).expect("live carry"));
-                    let dead_payload = leave_unread
-                        .then(|| Payload::allocate(payer, 32).expect("dead unread payload"));
+                    let dead_payload = leave_unread.then(|| {
+                        Payload::allocate(payer.clone(), 32).expect("dead unread payload")
+                    });
                     let live_payloads = [(); QUEUE_MESSAGES]
-                        .map(|()| Payload::allocate(payer, 32).expect("payload"));
+                        .map(|()| Payload::allocate(payer.clone(), 32).expect("payload"));
                     let retired = ipc::endpoint(arena, dead_id).expect("owned endpoint");
                     let survivor = ipc::endpoint(arena, live_id).expect("owned peer");
                     let queue_bytes = retired
@@ -1575,4 +1577,90 @@ fn member_chunk_charges(checks: &mut Checks, baseline: Totals) {
     checks
         .check("member chunk charges grow at 17 threads and refund when the process is gone")
         .equals(assert_recount(PrivateBacking::default()), baseline);
+}
+
+fn job_tree(checks: &mut Checks, baseline: Totals) {
+    use crate::objects::jobs::JobId;
+    use abi::AxiomError;
+    use abi::job::{JobLimits, POLICY_ALL, POLICY_EXECUTE};
+
+    let mk = |p, l, pol| with_objects(|a, _| a.create_job(p, (l, pol)));
+    let recount = |extra: &[_]| {
+        assert_recount(PrivateBacking {
+            extra_charges: extra,
+            ..PrivateBacking::default()
+        })
+    };
+    let live_jobs = || crate::objects::stats().live(ObjectKind::Job);
+    let committed = |b| Totals {
+        reserved: Usage::memory(0),
+        committed: Usage::memory(b),
+    };
+
+    let mut chain = [ObjectId::from_raw(0); 7];
+    let mut parent = JobId::Root;
+    for slot in &mut chain {
+        *slot = mk(parent, JobLimits::UNLIMITED, POLICY_ALL).expect("depth <= 8");
+        parent = JobId::Child(*slot);
+    }
+    let ninth = mk(parent, JobLimits::UNLIMITED, POLICY_ALL);
+    let tight = mk(
+        JobId::Root,
+        JobLimits {
+            memory: 4096,
+            ..JobLimits::UNLIMITED
+        },
+        POLICY_ALL,
+    );
+    let _ = recount(&[]);
+    checks
+        .check("job chain reaches depth 8 and refuses depth 9 and tight limits")
+        .equals(
+            (ninth, tight),
+            (Err(AxiomError::Unsupported), Err(AxiomError::Unsupported)),
+        );
+
+    let [d2, d3, d4] = [chain[0], chain[1], chain[2]].map(JobId::Child);
+    let sib_id = mk(d2, JobLimits::UNLIMITED, POLICY_EXECUTE).expect("sibling");
+    let sib = JobId::Child(sib_id);
+    assert_eq!(
+        mk(sib, JobLimits::UNLIMITED, POLICY_ALL),
+        Err(AxiomError::AccessDenied)
+    );
+
+    let targets = [JobId::Root, d2, d3, d4, sib];
+    let mem = || with_objects(|a, _| targets.map(|j| a.job_info(j).expect("info").memory));
+    let [b0, b1, b2, b3, b4] = mem();
+    let (charge, ipc) = with_objects(|a, _| {
+        let res = a.reserve_charge_in(d3, 512);
+        let charge = a.commit_charge(res);
+        let [ipc] = IpcCharge::reserve([(a.ipc_payer(d3), IpcUsage::payload(128))]).expect("ipc");
+        (charge, ipc)
+    });
+    let _ = recount(&[(d3, committed(512), IpcUsage::payload(128))]);
+    checks
+        .check("a memory charge and IPC charge at depth 3 appear in every ancestor only")
+        .equals(mem(), [b0 + 640, b1 + 640, b2 + 640, b3, b4]);
+    drop(ipc);
+    with_objects(|a, _| a.give_back(charge));
+
+    let held = with_objects(|a, _| {
+        let res = a.reserve_charge_in(sib, 256);
+        a.commit_charge(res)
+    });
+    crate::objects::release(&[sib_id]);
+    let _ = recount(&[(sib, committed(256), IpcUsage::default())]);
+    let alive_held = live_jobs();
+    with_objects(|a, _| a.give_back(held));
+    checks
+        .check("a job outlives its last handle while a charge lives and frees on refund")
+        .equals((alive_held, live_jobs()), (8, 7));
+
+    crate::objects::release(&chain[..6]);
+    assert_eq!(live_jobs(), 7);
+    let _ = recount(&[]);
+    crate::objects::release(&[chain[6]]);
+    checks
+        .check("releasing depth 8 cascades across 7 empty ancestors back to baseline")
+        .equals((live_jobs(), recount(&[])), (0, baseline));
 }

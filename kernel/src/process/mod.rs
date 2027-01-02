@@ -359,7 +359,7 @@ pub(crate) fn spawn_kernel(request: NewProcess<'_>) -> Result<Handle, LoadError>
 /// counter reaches zero again, no further label can be issued.
 static NEXT_LABEL: AtomicU64 = AtomicU64::new(1);
 
-fn new_label() -> Result<u64, AxiomError> {
+pub(crate) fn new_label() -> Result<u64, AxiomError> {
     NEXT_LABEL
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |label| {
             (label != 0).then(|| label.wrapping_add(1))
@@ -1585,7 +1585,8 @@ pub(crate) const fn check_can_leave(kind: ObjectKind) -> Result<(), AxiomError> 
         | ObjectKind::MediatedPorts
         | ObjectKind::DevicesRoot
         | ObjectKind::Device
-        | ObjectKind::FaultPort => Ok(()),
+        | ObjectKind::FaultPort
+        | ObjectKind::Job => Ok(()),
         ObjectKind::Task
         | ObjectKind::Process
         | ObjectKind::Thread

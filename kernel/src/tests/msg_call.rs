@@ -414,7 +414,7 @@ fn quota_three_payer_call_atomic(c: &mut Checks) {
     a.write(DATA, b"xy");
     a.write(TRANSFERS, &moving(source, READ).encode());
 
-    let held = ipc::Payload::allocate(IpcPayer, ipc::PAYLOAD_LIMIT - 16)
+    let held = ipc::Payload::allocate(IpcPayer::ROOT, ipc::PAYLOAD_LIMIT - 16)
         .expect("leave room for the request but not the reply");
     let private = || PrivateBacking {
         detached_payload: Some(&held),
@@ -877,7 +877,8 @@ fn late_request_page(c: &mut Checks) {
             (Err(TIMED_OUT), Err(BUSY)),
         );
     let held = objects::with_objects(|_, _| {
-        ipc::Payload::allocate(IpcPayer, ipc::PAYLOAD_LIMIT - 16).expect("fill shared allowance")
+        ipc::Payload::allocate(IpcPayer::ROOT, ipc::PAYLOAD_LIMIT - 16)
+            .expect("fill shared allowance")
     });
     c.check("a failed allocation takes precedence over that deadline")
         .equals(call(&mut a), Err(AxiomError::OutOfMemory));
@@ -2132,7 +2133,8 @@ fn reservations(c: &mut Checks) {
         );
 
     let held = objects::with_objects(|_, _| {
-        ipc::Payload::allocate(IpcPayer, ipc::PAYLOAD_LIMIT - 16).expect("fill shared allowance")
+        ipc::Payload::allocate(IpcPayer::ROOT, ipc::PAYLOAD_LIMIT - 16)
+            .expect("fill shared allowance")
     });
     let input = args(&mut a, left, (shape(), FOREVER));
     c.check("a reply reservation is charged before committing its request")

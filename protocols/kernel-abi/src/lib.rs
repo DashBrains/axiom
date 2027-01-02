@@ -18,6 +18,7 @@ pub mod clock;
 pub mod conditions;
 pub mod device;
 pub mod fault;
+pub mod job;
 pub mod memory;
 mod messages;
 mod process_control;
@@ -173,6 +174,8 @@ pub enum ObjectKind {
     Directory = 9,
     /// The network device: raw Ethernet frames in and out.
     NetDevice = 10,
+    /// A resource-accounting and policy job ([`crate::job`]).
+    Job = 20,
     /// A receiver for stopped threads ([`crate::fault`]).
     FaultPort = 22,
     /// A set of objects to wait for together ([`crate::wait_set`]).
@@ -189,7 +192,7 @@ pub enum ObjectKind {
 }
 
 impl ObjectKind {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Task,
         Self::Channel,
         Self::MemoryRegion,
@@ -200,6 +203,7 @@ impl ObjectKind {
         Self::File,
         Self::Directory,
         Self::NetDevice,
+        Self::Job,
         Self::FaultPort,
         Self::WaitSet,
         Self::DevicesRoot,
@@ -220,6 +224,7 @@ impl ObjectKind {
             8 => Some(Self::File),
             9 => Some(Self::Directory),
             10 => Some(Self::NetDevice),
+            20 => Some(Self::Job),
             22 => Some(Self::FaultPort),
             24 => Some(Self::WaitSet),
             30 => Some(Self::DevicesRoot),
@@ -243,12 +248,13 @@ impl ObjectKind {
             Self::File => 7,
             Self::Directory => 8,
             Self::NetDevice => 9,
-            Self::FaultPort => 10,
-            Self::WaitSet => 11,
-            Self::DevicesRoot => 12,
-            Self::Device => 13,
-            Self::Interrupt => 14,
-            Self::MediatedPorts => 15,
+            Self::Job => 10,
+            Self::FaultPort => 11,
+            Self::WaitSet => 12,
+            Self::DevicesRoot => 13,
+            Self::Device => 14,
+            Self::Interrupt => 15,
+            Self::MediatedPorts => 16,
         }
     }
 }
@@ -1643,6 +1649,7 @@ mod tests {
         assert_eq!(ObjectKind::from_u8(34), None);
         assert_eq!(
             [
+                ObjectKind::Job as u8,
                 ObjectKind::FaultPort as u8,
                 ObjectKind::WaitSet as u8,
                 ObjectKind::DevicesRoot as u8,
@@ -1650,7 +1657,7 @@ mod tests {
                 ObjectKind::Interrupt as u8,
                 ObjectKind::MediatedPorts as u8,
             ],
-            [22, 24, 30, 31, 32, 33]
+            [20, 22, 24, 30, 31, 32, 33]
         );
     }
 

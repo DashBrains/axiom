@@ -1046,6 +1046,7 @@ fn tracked(access: Access) -> bool {
         | ObjectKind::File
         | ObjectKind::Directory
         | ObjectKind::NetDevice
+        | ObjectKind::Job
         | ObjectKind::DevicesRoot
         | ObjectKind::Device
         | ObjectKind::Interrupt

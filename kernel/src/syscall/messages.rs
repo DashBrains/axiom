@@ -814,6 +814,7 @@ pub(super) fn handle_info(caller: ObjectId, raw: u64, pointer: u64) -> Result<u6
             | Object::Directory(_)
             | Object::NetDevice(_)
             | Object::FaultPort(_)
+            | Object::Job(_)
             | Object::WaitSet(_)
             | Object::MediatedPorts
             | Object::DevicesRoot

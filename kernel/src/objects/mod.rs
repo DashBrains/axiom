@@ -34,7 +34,7 @@ use crate::synchronization::{Lock, LockName};
 use abi::version::Version;
 use address_space::AddressSpace;
 use device::{Device, Interrupt};
-use jobs::{Charge, Charged, Record, Root};
+use jobs::{Charge, Charged, Job, JobId, Record, Root};
 use memory_object::{Backing, MemoryObject};
 use wait_set::WaitSet;
 use word::WordWait;
@@ -229,7 +229,18 @@ impl ObjectArena {
         self.add_scheduler_vacant(charge);
     }
 
+    fn transfer_to_root(&mut self, charge: Charge) -> Charge {
+        if charge.payer() == JobId::Root {
+            return charge;
+        }
+        let bytes = charge.usage().memory;
+        self.give_back(charge);
+        let reserved = self.job.reserve(bytes);
+        self.job.commit(reserved)
+    }
+
     pub(crate) fn return_scheduler_slot_charge(&mut self, charge: Charge) {
+        let charge = self.transfer_to_root(charge);
         self.add_scheduler_vacant(charge);
     }
 
@@ -252,7 +263,10 @@ impl ObjectArena {
     pub(crate) fn return_kernel_stack_charge(&mut self, slot: usize, charge: Charge) {
         if slot >= process::usermode::USER_STACK_SLOTS {
             self.give_back(charge);
-        } else if let Some(cache) = &mut self.stack_cache {
+            return;
+        }
+        let charge = self.transfer_to_root(charge);
+        if let Some(cache) = &mut self.stack_cache {
             cache.merge(charge);
         } else {
             self.stack_cache = Some(charge);
@@ -362,6 +376,10 @@ impl ObjectArena {
     }
 
     fn reserve_installed(&mut self) -> ObjectReservation {
+        self.reserve_installed_in(JobId::Root)
+    }
+
+    pub(super) fn reserve_installed_in(&mut self, job: JobId) -> ObjectReservation {
         let slot = self
             .objects
             .reserve()
@@ -374,12 +392,12 @@ impl ObjectArena {
             job_accounting::Usage::memory(Self::SLOT_BYTES),
             &mut self.job,
         );
-        let charge = self.job.reserve(Self::SLOT_BYTES);
+        let charge = self.reserve_charge_in(job, Self::SLOT_BYTES);
         ObjectReservation { slot, charge }
     }
 
     pub(crate) fn fill_reserved(&mut self, reserved: ObjectReservation, value: Object) -> ObjectId {
-        let charge = self.job.commit(reserved.charge);
+        let charge = self.commit_charge(reserved.charge);
         *self.count_kind(value.kind()) += 1;
         self.objects
             .fill_reserved(reserved.slot, Charged { value, charge })
@@ -387,7 +405,12 @@ impl ObjectArena {
 
     pub(crate) fn cancel_reserved(&mut self, reserved: ObjectReservation) {
         self.objects.cancel_reserved(reserved.slot);
-        let charge = self.job.commit(reserved.charge);
+        let charge = self.commit_charge(reserved.charge);
+        self.return_slot_charge(charge);
+    }
+
+    fn return_slot_charge(&mut self, charge: Charge) {
+        let charge = self.transfer_to_root(charge);
         self.add_vacant_backing(charge);
     }
 
@@ -410,7 +433,7 @@ impl ObjectArena {
         else {
             return Ok(None);
         };
-        self.add_vacant_backing(charge);
+        self.return_slot_charge(charge);
         *self.count_kind(value.kind()) -= 1;
         Ok(Some(value))
     }
@@ -446,6 +469,7 @@ impl ObjectArena {
                 assert!(memory.pages().is_none(), "dropping owned pages in OBJECTS");
             }
             Object::Channel(endpoint) => endpoint.discard_unshared(self),
+            Object::Job(job) => jobs::finish_released(self, job),
             Object::Console
             | Object::KernelTask
             | Object::Heap
@@ -563,6 +587,11 @@ pub(crate) enum Object {
     /// One interrupt of an assigned device; its count is the backend's.
     Interrupt(Interrupt),
     FaultPort(fault_port::Port),
+    #[cfg_attr(
+        not(feature = "test-jobs-root"),
+        expect(dead_code, reason = "until job system calls land")
+    )]
+    Job(Record<Job>),
 }
 
 // The arena has room for `OBJECT_LIMIT` of these.
@@ -587,6 +616,7 @@ impl Object {
             Self::Device(_) => ObjectKind::Device,
             Self::Interrupt(_) => ObjectKind::Interrupt,
             Self::FaultPort(_) => ObjectKind::FaultPort,
+            Self::Job(_) => ObjectKind::Job,
         }
     }
 
@@ -738,6 +768,7 @@ impl Object {
             | Self::DevicesRoot
             | Self::Device(_)
             | Self::FaultPort(_)
+            | Self::Job(_)
             | Self::Interrupt(_) => Err(AxiomError::WrongKind),
         }
     }
@@ -798,6 +829,10 @@ impl Object {
             Self::Device(device) => Some(&mut device.watchers),
             Self::Interrupt(interrupt) => Some(&mut interrupt.watchers),
             Self::FaultPort(port) => Some(&mut port.watchers),
+            Self::Job(job) => {
+                let [job] = job.as_mut();
+                Some(&mut job.watchers)
+            }
             Self::Console
             | Self::KernelTask
             | Self::Heap
@@ -1529,6 +1564,13 @@ fn release_object(arena: &mut ObjectArena, id: ObjectId, queue: Option<DetachedQ
             assert_unwatched(watchers);
         }
     }
+    if let Some(Object::Job(job)) = object {
+        jobs::finish_released(arena, job);
+        return Released {
+            queue,
+            ..Released::NOTHING
+        };
+    }
     Released {
         object,
         queue,
@@ -1558,6 +1600,10 @@ fn drain_wait_lists(object: &mut Object) {
         Object::WaitSet(set) => {
             let [set] = set.as_mut();
             set.waiters.wake_all();
+        }
+        Object::Job(job) => {
+            let [job] = job.as_mut();
+            job.waiters.wake_all();
         }
         Object::Console
         | Object::KernelTask
@@ -1709,6 +1755,7 @@ fn finalize(object: Object, completion: Option<ObjectId>) -> Option<DetachedQueu
     match object {
         Object::Process(_) => panic!("a process was destroyed outside the reaper"),
         Object::WaitSet(_) => panic!("a wait set was destroyed before its entries (W2)"),
+        Object::Job(_) => panic!("a job was destroyed outside OBJECTS"),
         Object::AddressSpace(space) => space.destroy(),
         // No mapping is left, because each owns a reference (F2).
         Object::Memory(memory) => drop(memory),

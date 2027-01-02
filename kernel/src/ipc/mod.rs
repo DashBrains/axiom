@@ -131,7 +131,7 @@ impl Payload {
     }
 
     pub(crate) fn allocate_local(length: usize) -> Result<Self, AxiomError> {
-        let [charge] = IpcCharge::reserve([(IpcPayer, Self::usage(length)?)])?;
+        let [charge] = IpcCharge::reserve([(IpcPayer::ROOT, Self::usage(length)?)])?;
         let value = Self::buffer_with(length, &charge, crate::memory::heap::try_allocate_bytes)?;
         Ok(Self(Charged { value, charge }))
     }

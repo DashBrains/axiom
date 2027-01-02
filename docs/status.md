@@ -1,5 +1,26 @@
 # Axiom status
 
+## M45 step 11a-1. Kernel job store, ABI records, and per-job IPC counters
+
+Complete. Added `ObjectKind::Job = 20`, `JobLimits` (32 B), and `JobInfo` (72 B)
+with layout tests (`version::CURRENT` stays 1.26). Added `Object::Job` and a
+depth-8 job tree in `objects/jobs.rs` with an inline root fast path, per-job
+`own_bytes`, self-reference lifetime, iterative upward cascade, non-root root-bucket
+transfers, and lock-free `Arc<IpcNode>` per-job IPC chains with iterative drop.
+Extended `job-recount` to verify every job's `own_bytes`, subtree totals,
+`child_jobs`, and IPC usage; added depth-8, depth-3 charge/IPC, outliving-handle,
+and 7-ancestor cascade checks to `jobs-root`. No new dependency is added.
+
+- Changed: `protocols/kernel-abi/src/{lib,job}.rs`, `kernel/job-accounting/src/lib.rs`,
+  `kernel/src/objects/{jobs,mod,handles}.rs`, `kernel/src/process/mod.rs`,
+  `kernel/src/ipc/mod.rs`, `kernel/src/syscall/{ipc,messages,message_call,object_wait,wait_set}.rs`,
+  `kernel/src/tests/{hooks,jobs_root,msg_call,tcp}.rs`, `tools/test-serial.sh`,
+  `docs/adr/{0048-jobs-and-quotas,0067-root-job-accounting}.md`, `docs/{invariants,status}.md`.
+- Verification: fmt, layout, diff check, `abi` and `job-accounting` host tests,
+  production Clippy, and all-features Clippy passed. QEMU, mutation, and hold runs
+  run via host/CI.
+- Next: M45 step 11a-2 not started.
+
 ## M45 step 10b, piece 4. 1,024 user threads, O(1) call cleanup, and IPC counters
 
 Complete. Published `CallerIdentity::member_index` (`scheduler/identity.rs`,

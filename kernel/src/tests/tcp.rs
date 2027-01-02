@@ -647,7 +647,7 @@ fn take_message_memory() -> Vec<Payload> {
     let mut taken = Vec::new();
     let mut size = PAYLOAD_LIMIT / 4;
     while size > 0 {
-        match Payload::allocate(IpcPayer, size) {
+        match Payload::allocate(IpcPayer::ROOT, size) {
             Ok(payload) => taken.push(payload),
             Err(_) => size /= 2,
         }

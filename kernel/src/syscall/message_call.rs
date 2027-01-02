@@ -403,7 +403,7 @@ fn stage_request(
                 IpcPayer::of(arena, thread),
             ],
         ),
-        DraftSource::Mapped(_) => (Growth::MappedOnly, [IpcPayer; 3]),
+        DraftSource::Mapped(_) => (Growth::MappedOnly, [const { IpcPayer::ROOT }; 3]),
     };
     let [entry_charge, request_charge, reply_charge] = IpcCharge::reserve([
         (sender, table),

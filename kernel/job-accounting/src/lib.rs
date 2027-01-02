@@ -231,6 +231,12 @@ impl<I: Copy + Eq, const N: usize> Reserved<I, N> {
 }
 
 impl<I: Copy + Eq> Reserved<I, 1> {
+    /// Owner of this reservation.
+    pub fn payer(&self) -> I {
+        let [request] = &self.0;
+        request.payer
+    }
+
     /// Usage still held by this reservation.
     pub fn usage(&self) -> Usage {
         let [request] = &self.0;
@@ -294,6 +300,11 @@ impl<I: Copy + Eq> Committed<I> {
             totals.committed = totals.committed.checked_sub(usage)?;
             Some(totals)
         });
+    }
+
+    /// Owner of this charge.
+    pub fn payer(&self) -> I {
+        self.0.payer
     }
 
     /// Usage still held by this charge.

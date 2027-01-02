@@ -225,6 +225,7 @@ fn block(object: &Object, deadline: u64) -> Result<Block, AxiomError> {
         | Object::File(_)
         | Object::Directory(_)
         | Object::NetDevice(_)
+        | Object::Job(_)
         | Object::WaitSet(_)
         | Object::MediatedPorts
         | Object::DevicesRoot
