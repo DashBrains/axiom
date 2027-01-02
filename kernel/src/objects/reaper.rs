@@ -228,6 +228,7 @@ fn run_devices() {
     feature = "test-delegate-negative",
     feature = "test-exceptions",
     feature = "test-limits",
+    feature = "test-msg-call",
     feature = "test-smp-ipc",
     feature = "test-stop",
     feature = "test-tickets",

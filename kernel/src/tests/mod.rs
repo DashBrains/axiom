@@ -228,6 +228,8 @@ mod memory;
 mod msg;
 #[cfg(feature = "test-msg-call")]
 mod msg_call;
+#[cfg(feature = "test-msg-call")]
+pub(crate) use msg_call::record_local_start;
 #[cfg(feature = "test-msg-negative")]
 mod msg_negative;
 #[cfg(feature = "test-net")]

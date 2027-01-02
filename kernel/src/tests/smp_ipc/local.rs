@@ -164,6 +164,7 @@ fn native_waits(checks: &mut Checks) {
     checks
         .check("revocation withdraws the links of a local wait")
         .equals(complete(&mut waiter), Err(AxiomError::InvalidHandle));
+    drop(waiter);
 }
 
 fn local_room_wake(checks: &mut Checks) {
