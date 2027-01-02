@@ -20,7 +20,10 @@ use super::{
     with_objects,
 };
 use crate::console::InputClaim;
-use crate::ipc::{BoundEnd, NativeBinding, calls::allocate_one};
+use crate::ipc::{
+    BoundEnd, NativeBinding,
+    calls::{Active, allocate_one},
+};
 use crate::memory::heap;
 use crate::synchronization::{Lock, LockName};
 
@@ -32,17 +35,20 @@ pub(crate) struct HandleState {
     pub(crate) local: ProcessLocal,
 }
 
-pub(crate) type ReplySlots = [Option<Handle>; abi::channel::MESSAGE_HANDLES];
+pub(crate) struct CallCleanup {
+    pub(crate) call: Active,
+    pub(crate) slots: [Option<Handle>; abi::channel::MESSAGE_HANDLES],
+}
 
 pub(crate) struct ProcessLocal {
     pub(crate) threads: [Option<ObjectId>; PROCESS_THREADS],
     input_claim: Option<InputClaim>,
     /// One cleanup registration per member with a committed call.
-    replies: Box<[Option<ReplySlots>]>,
+    replies: Box<[Option<CallCleanup>]>,
 }
 
 impl ProcessLocal {
-    pub(crate) const REPLY_BYTES: usize = PROCESS_THREADS * size_of::<Option<ReplySlots>>();
+    pub(crate) const REPLY_BYTES: usize = PROCESS_THREADS * size_of::<Option<CallCleanup>>();
 
     pub(crate) fn claim_input(&mut self) {
         self.input_claim.get_or_insert_with(InputClaim::new);
@@ -54,11 +60,15 @@ impl ProcessLocal {
         }
     }
 
-    pub(crate) fn reply_slots(&mut self, thread: ObjectId) -> &mut Option<ReplySlots> {
+    pub(crate) fn reply_cleanup(&mut self, thread: ObjectId) -> &mut Option<CallCleanup> {
         let place = self.threads.iter().position(|entry| *entry == Some(thread));
         place
             .and_then(|place| self.replies.get_mut(place))
             .unwrap_or_else(|| panic!("a call lost its process membership"))
+    }
+
+    pub(crate) fn active_calls(&self) -> impl Iterator<Item = &Active> {
+        self.replies.iter().flatten().map(|cleanup| &cleanup.call)
     }
 
     pub(crate) fn forget(&mut self, thread: ObjectId) -> bool {
@@ -131,7 +141,7 @@ impl HandleState {
     }
 
     #[inline(never)]
-    fn init_control(slot: &mut MaybeUninit<Lock<Self>>, replies: Box<[Option<ReplySlots>]>) {
+    fn init_control(slot: &mut MaybeUninit<Lock<Self>>, replies: Box<[Option<CallCleanup>]>) {
         slot.write(Lock::new(
             LockName::Process,
             Self {

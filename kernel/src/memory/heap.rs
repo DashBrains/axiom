@@ -291,7 +291,7 @@ pub(crate) fn try_allocate_bytes(capacity: usize) -> Result<Vec<u8>, AxiomError>
 }
 
 #[inline]
-fn allocate_layout(layout: Layout) -> Result<NonNull<u8>, AxiomError> {
+pub(crate) fn allocate_layout(layout: Layout) -> Result<NonNull<u8>, AxiomError> {
     assert_ne!(layout.size(), 0, "the allocation layout must be nonempty");
     provision(layout.size(), || {
         // SAFETY: the layout has nonzero size.

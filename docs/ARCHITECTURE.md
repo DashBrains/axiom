@@ -361,9 +361,10 @@ channel, limits and reader loss.
 
 ABI 1.6 adds `channel_call`. The caller's endpoint tracks up to 16
 outstanding or abandoned request IDs. The endpoint's job pays for its
-table. The calling thread owns and pays for its reserved reply buffer and
-handle slots. A fitting reply goes directly to that
-reservation and can arrive while the ordinary queue is full. A failure
+table. The caller's process owns the thread's charged record, reserved
+reply buffer, and handle slots. Pair guards access to the record. A
+fitting reply goes directly to that reservation and can arrive while
+the ordinary queue is full. A failure
 after the request is queued returns `OutcomeUnknown`.
 
 ABI 1.7 adds `thread_self`, `thread_create`, `thread_start`, `thread_exit`,

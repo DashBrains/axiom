@@ -259,7 +259,7 @@ fn send_round(
             .and_then(|[entries]| entries.thread(id));
         match thread {
             Some(thread) => {
-                let call = calls::reply_mut_in(round.arena, thread, &pair);
+                let call = calls::reply_in(round.arena, thread, &pair);
                 if call.expired_at(calls::arrival_ticks())
                     || !pair.here().is_open()
                     || call.revoked
@@ -306,7 +306,7 @@ fn send_round(
         }
     }
     if let Some(ReplyRoute::Deliver { id, thread }) = reply {
-        let call = calls::reply_mut_in(round.arena, thread, &pair);
+        let call = calls::reply_mut_in(round.arena, thread, &mut pair);
         let original = call.original;
         let Some(output) = call.payload.as_mut_slice().get_mut(..payload.len()) else {
             panic!("classified reply exceeds its reservation");

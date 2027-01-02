@@ -457,7 +457,7 @@ fn edit_call(p: &Proxy, edit: impl FnOnce(&mut calls::Call)) {
     let process = process_id(p);
     objects::with_objects(|arena, _| {
         let thread = only_thread(arena, process);
-        edit(&mut calls::get_mut(arena, thread));
+        edit(&mut calls::get(arena, thread));
     });
 }
 
@@ -1262,10 +1262,9 @@ fn deadlines(c: &mut Checks) {
             super::hooks::arm(1, move || {
                 objects::with_objects(|arena, _| {
                     let thread = only_thread(arena, process);
-                    let thread = process::thread_mut(arena, thread).expect("a proxy thread");
                     // The caller may have finished on another CPU.
-                    if let Some(call) = &mut thread.reply {
-                        call.lock_mut().deadline = clock::ticks();
+                    if let Some(mut call) = calls::get_if_active(arena, thread) {
+                        call.deadline = clock::ticks();
                     }
                 });
             });
@@ -1518,7 +1517,7 @@ fn caller_still_reads(c: &mut Checks) {
                 end,
             )?;
             assert!(pair.lose_rights((end, peer), (WRITE, None)).is_none());
-            calls::replace_test_handle(arena, (thread, source), &pair);
+            calls::replace_test_handle(&mut state.local, (thread, source), &pair);
             drop(pair);
             ipc::tell_loss(arena, end, WRITE);
             Ok::<_, AxiomError>(())

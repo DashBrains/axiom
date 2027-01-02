@@ -459,15 +459,16 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             let backing = match object {
                 Object::Process(process) => {
                     let [record] = process.as_ref();
-                    size_of_val(process.as_ref()) + record.lock_handles().backing_bytes()
-                }
-                Object::Thread(thread) => {
-                    let [record] = thread.as_ref();
-                    if let Some(call) = &record.reply {
+                    let state = record.lock_handles();
+                    for call in state.local.active_calls() {
                         let (records, payload) = call.usage();
                         ipc.records += records;
                         ipc.payload += payload;
                     }
+                    size_of_val(process.as_ref()) + state.backing_bytes()
+                }
+                Object::Thread(thread) => {
+                    let [record] = thread.as_ref();
                     let holds_stack = !matches!(record.state, ThreadLife::Stopped(_));
                     assert_eq!(
                         record.fault.is_some(),

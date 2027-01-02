@@ -113,10 +113,14 @@ paused entries too.
 The release driver drains a detached ring outside Pair and restores the
 empty backing under Pair if an end survives. Keeping one
 end keeps both rings and the pair control charged to their original job.
-The pair owns a lazy ID table per end and protects the charged active
-call record. The thread keeps the allocation for cleanup and retains
-the caller's end. Retiring an end detaches its ID table under the pair
-and returns the table's charge after freeing it.
+The pair owns a lazy ID table per end and guards access to the active
+call record. The process owns the stable, charged allocation alongside
+the member's reserved reply slots. The thread's global lookup link
+borrows the same record under `OBJECTS`. The call retains the caller's
+end. Cleanup unlinks the ID route and thread link before taking the
+allocation from the process and freeing it outside those locks.
+Retiring an end detaches its ID table under Pair and returns the table's
+charge after freeing it.
 
 An address-space arena entry owns a charged control. Each user-memory
 helper may borrow or retain it during one round under `OBJECTS`. The
@@ -182,7 +186,7 @@ length and overlap. Object wait resolves its handle before condition
 bits and checks supported conditions before access.
 
 Before any local sends, put call state and routing under the pair. The
-process keeps the call cleanup link and the reserved receive slots.
+process owns the call cleanup record and the reserved receive slots.
 Closing or moving the call handle revokes use of that exact binding. The
 hold that takes the handle out marks the call. A reply reads that mark and
 never the caller's table, so it needs no process lock after a space lock.
