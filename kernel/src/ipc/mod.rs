@@ -84,21 +84,18 @@ pub(crate) const RELEASE_CHAIN_REFERENCES: usize = 2 * QUEUE_REFERENCES - 1;
 const MAX_DETACHED_REFERENCES: usize =
     MESSAGE_HANDLES * QUEUE_REFERENCES + RELEASE_CHAIN_REFERENCES;
 
-// An end holds endpoints in its queue and in pending replies. Its own references
-// can also sit in every queue, pending reply, and detached release list. Ring-3
-// callers remain bounded by `KERNEL_STACK_SLOTS` until dynamic kernel stacks land.
-const HOLD_BITS: u32 = 9;
-const ONE_QUEUED: u32 = 1 << HOLD_BITS;
-const HOLD_MASK: u32 = ONE_QUEUED - 1;
+// An end holds endpoints in its queue and in pending replies (`holds: u16`).
+// Its own references can also sit in every queue, pending reply, and detached
+// release list (`queued_in: u32`), bounded by `KERNEL_STACK_SLOTS = 1,024`.
 const _: () = assert!(
     QUEUE_REFERENCES + crate::process::usermode::KERNEL_STACK_SLOTS * MESSAGE_HANDLES
-        <= HOLD_MASK as usize
+        <= u16::MAX as usize
 );
 const _: () = assert!(
     OBJECT_LIMIT * QUEUE_REFERENCES
         + crate::process::usermode::KERNEL_STACK_SLOTS * MESSAGE_HANDLES
         + (crate::process::usermode::KERNEL_STACK_SLOTS + 1) * MAX_DETACHED_REFERENCES
-        <= (u32::MAX >> HOLD_BITS) as usize
+        <= u32::MAX as usize
 );
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -470,9 +467,10 @@ pub(crate) struct Endpoint {
     legacy_waiters: Waiters,
     /// The entries of wait sets that name this end.
     watchers: Watchers,
-    /// In the low bits, endpoint grants this end holds. Above them, grants of
-    /// this end that are held by queues, replies, or detached releases.
-    queue_counts: u32,
+    /// Legacy-end grants held in this end's queue, and grants of this end held
+    /// in queues, replies, or detached releases.
+    holds: u16,
+    queued_in: u32,
 }
 
 impl Endpoint {
@@ -482,7 +480,8 @@ impl Endpoint {
             messages,
             legacy_waiters: EMPTY_WAITERS,
             watchers: Watchers::EMPTY,
-            queue_counts: 0,
+            holds: 0,
+            queued_in: 0,
         }
     }
 
@@ -690,7 +689,7 @@ impl LockedEnd<'_> {
     pub(crate) fn pop_message(&mut self) -> Option<NativeMessage> {
         let side = self.here_mut();
         let message = side.queue.pop_front()?;
-        remove_holds(&mut side.carries, message.endpoints());
+        side.remove_holds(message.endpoints());
         Some(message)
     }
 }
@@ -764,61 +763,61 @@ impl Endpoint {
     }
 
     pub(crate) fn holds(&self) -> u32 {
-        self.carries() & HOLD_MASK
-    }
-
-    pub(crate) fn queued_in(&self) -> u32 {
-        self.carries() >> HOLD_BITS
-    }
-
-    fn carries(&self) -> u32 {
         match &self.messages {
-            Messages::Legacy(_) => self.queue_counts,
-            Messages::Native(end) => end.control.lock().end(end.side).carries,
+            Messages::Legacy(_) => u32::from(self.holds),
+            Messages::Native(end) => u32::from(end.control.lock().end(end.side).holds),
         }
     }
 
-    fn change_carries(&mut self, change: impl FnOnce(&mut u32)) {
+    pub(crate) fn queued_in(&self) -> u32 {
         match &self.messages {
-            Messages::Legacy(_) => change(&mut self.queue_counts),
-            Messages::Native(end) => change(&mut end.control.lock().end_mut(end.side).carries),
+            Messages::Legacy(_) => self.queued_in,
+            Messages::Native(end) => end.control.lock().end(end.side).queued_in,
         }
     }
 
     /// Records `count` endpoints added to this end's queue.
     pub(crate) fn add_holds(&mut self, count: u16) {
-        let count = u32::from(count);
-        if count != 0 {
-            self.change_carries(|carries| {
-                assert!(
-                    (*carries & HOLD_MASK) + count <= HOLD_MASK,
-                    "endpoint grants fit their counter"
-                );
-                *carries += count;
-            });
+        if count == 0 {
+            return;
+        }
+        match &self.messages {
+            Messages::Legacy(_) => {
+                self.holds = self
+                    .holds
+                    .checked_add(count)
+                    .unwrap_or_else(|| panic!("endpoint grants fit their counter"));
+            }
+            Messages::Native(end) => end.control.lock().end_mut(end.side).add_holds(count),
         }
     }
 
     /// Records `count` endpoints taken from this end's queue.
     pub(crate) fn remove_holds(&mut self, count: u16) {
-        if count != 0 {
-            self.change_carries(|carries| remove_holds(carries, count));
+        if count == 0 {
+            return;
+        }
+        match &self.messages {
+            Messages::Legacy(_) => self.holds = self.holds.saturating_sub(count),
+            Messages::Native(end) => end.control.lock().end_mut(end.side).remove_holds(count),
         }
     }
 
     /// Records this endpoint entering a queue.
     #[cfg(feature = "test-jobs-root")]
     pub(crate) fn enter_queue(&mut self) {
-        self.change_carries(|carries| *carries += ONE_QUEUED);
+        match &self.messages {
+            Messages::Legacy(_) => self.queued_in += 1,
+            Messages::Native(end) => end.control.lock().end_mut(end.side).enter_queue(),
+        }
     }
 
     /// Records this endpoint leaving a queue.
     pub(crate) fn leave_queue(&mut self) {
-        self.change_carries(|carries| {
-            if *carries >= ONE_QUEUED {
-                *carries -= ONE_QUEUED;
-            }
-        });
+        match &self.messages {
+            Messages::Legacy(_) => self.queued_in = self.queued_in.saturating_sub(1),
+            Messages::Native(end) => end.control.lock().end_mut(end.side).leave_queue(),
+        }
     }
 
     pub(crate) fn mark_closed(&mut self) {
@@ -858,10 +857,6 @@ fn waiter_list(waiters: &mut Waiters, interest: Interest) -> &mut WaitList {
     waiters
         .get_mut(interest as usize)
         .unwrap_or_else(|| panic!("each interest has a waiter list"))
-}
-
-fn remove_holds(carries: &mut u32, count: u16) {
-    *carries -= (*carries & HOLD_MASK).min(u32::from(count));
 }
 
 /// The endpoint `id` names, if it is a live one.
@@ -948,7 +943,7 @@ pub(crate) fn add_copy(
         return;
     };
     match &mut endpoint.messages {
-        Messages::Legacy(_) if queued => endpoint.queue_counts += ONE_QUEUED,
+        Messages::Legacy(_) if queued => endpoint.queued_in += 1,
         Messages::Legacy(_) => {}
         Messages::Native(end) => {
             let mut pair = end.control.lock();
@@ -1136,7 +1131,7 @@ fn detach_unread(
     }
     // Replies that wait for their delivery still count as held here.
     let carried = side.queue.iter().map(NativeMessage::endpoints).sum();
-    remove_holds(&mut side.carries, carried);
+    side.remove_holds(carried);
     side.queue.take(completion, Some(home))
 }
 

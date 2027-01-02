@@ -196,17 +196,6 @@ impl WaitList {
         next
     }
 
-    pub(crate) fn for_each(&self, mut visit: impl FnMut(ThreadPlace, ObjectId)) {
-        let mut cursor = self.head_link();
-        while let Some(id) = cursor {
-            let (place, thread, next) = self.entry(id);
-            if place != ThreadPlace::NONE {
-                visit(place, thread);
-            }
-            cursor = next;
-        }
-    }
-
     /// Unlinks `id`, which must currently be linked in this list under its owning lock.
     #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) fn unlink_id(&mut self, id: u16) -> ThreadPlace {

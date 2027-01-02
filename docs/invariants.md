@@ -115,11 +115,13 @@ cited below.
   frees make its blocks reusable. [ADR 0069](adr/0069-kernel-heap-backing.md)
   gives the cap and reserve. Entry 510 also holds the ring-0 stack region: seven
   permanent 4-page secondary idle stacks with guard pages, followed by 1,024
-  virtual user-thread stack slots (capped at 32 live user threads for now).
+  virtual user-thread stack slots (`KERNEL_STACK_SLOTS = 1,024`).
   User-thread stacks are mapped on demand (4 pages plus guard). Up to 15
   free stacks stay mapped. The 16th starts a batch that gives 8 back with one
-  `confirm_all`. Low memory gives all of them back, with no lock held. `usermode::init` maps the idle stacks, prepares the
-  initial leaf table, and maps one spare stack before the kernel half freezes.
+  `confirm_all`. Low memory gives all of them back, with no lock held.
+  `usermode::init` maps the idle stacks, prepares the 32 leaf tables covering
+  the 1,024 user stack slots, and maps one spare stack before the kernel half
+  freezes.
   Since M13, entry
   510 also holds the MMIO window (2 GiB in, 64 MiB; D1) and the DMA window
   (3 GiB in, 1 MiB; D2). Both only grow, and are never unmapped.
@@ -471,8 +473,8 @@ cited below.
     `CR4.OSXMMEXCPT`, and clears `CR4.OSXSAVE` and `CR4.FSGSBASE`. It clears
     `EFER.FFXSR` only if it reads as 1, because Intel reserves the bit.
   - Each user thread slot has a save area of 512 bytes beside the scheduler,
-    with the two segment bases next to it. That is 528 bytes, and
-    16.5 KiB for the 32 slots.
+    with the two segment bases next to it (528 bytes per slot, 8,448 bytes per
+    16-slot slab, up to 528 KiB across 1,024 slots).
     `scheduler::start` writes the initial state into it, over all that an
     earlier thread left: the x87 control word is 0x037F, `MXCSR` is 0x1F80,
     every register is empty or 0, and the thread pointer is the one that the
@@ -1228,13 +1230,14 @@ and `handles` QEMU cases check these rules.
     The `linux-applets` and `linux-startup` cases perform the same resource
     check after every fresh guest.
 - **O8. A thread takes a slot until it has stopped, and an object while it is
-  named.** At most 32 user threads exist system-wide, and up to 256 in one
+  named.** At most 1,024 user threads exist system-wide, and up to 256 in one
   process (`KERNEL_STACK_SLOTS`, `PROCESS_THREADS`). Created and live ones
   count, and those that the reaper has not reached. Each process stores its
   members and their preallocated call-cleanup slots in 16-member chunks; every
-  indexed lookup checks the thread's `ObjectId`, and `process::end`,
-  `handles_changed`, `ports::publish`, and `calls::revoke` walk members in
-  16-slot batches.
+  indexed lookup checks the thread's `ObjectId` (carried alongside
+  `CallerIdentity::member_index`), `handles_changed` skips `Block::Word`
+  waiters directly inside `SCHEDULER`, and `process::end`, `handles_changed`,
+  `ports::publish`, and `calls::revoke` walk members in 16-slot batches.
   - A thread is created, live, or stopped, and never goes back. `thread_start`
     changes the state in the hold that has checked it, so one of two callers
     starts the thread and the other gets `AlreadyExists`.
@@ -1478,8 +1481,9 @@ rules.
   A resumed syscall performs only its own work. All work for a stopped thread or
   an ended process runs in the reaper, on the kernel thread (O7).
 - **S3 — The kernel thread always gets a turn.** It is ready whenever it is
-  not running, so every round-robin cycle of the boot CPU reaches it: it waits at most one
-  tick per ready user thread, which is 320 ms beside 32 busy ones. It runs user
+  not running, so every round-robin cycle of the boot CPU reaches it: the boot
+  CPU returns to it after at most one tick (10 ms) or one turn per live slot,
+  whichever comes first, or whenever a stopped thread awaits reaping. It runs user
   threads only from its idle step and kernel waits. The reaper runs after user
   threads in the idle step and in waits for a process or the reaper. When an
   executor wake ends the idle step, the kernel thread gives ready user threads
@@ -1624,9 +1628,8 @@ rules.
 - **S7 — Bounded structures.** User thread slots live in nonmoving heap slabs
   of 16 slots indexed through a fixed directory (one boot slab of 16 slots,
   growing up to 64 slabs for 1,024 user slots, each with a 528-byte save area).
-  Programs remain capped at 32 live threads by the fixed ring-0 kernel stack pool
-  (`StackMask` in `process/usermode.rs` and `process/stack_room.rs`) until dynamic
-  kernel stacks land. Each slot carries a `ThreadPlace` (`u64`
+  Programs can hold up to 1,024 live user threads (`KERNEL_STACK_SLOTS = 1,024`,
+  at most 256 per process). Each slot carries a `ThreadPlace` (`u64`
   packing a 16-bit index and a 48-bit generation starting at 1). Slots never
   retire; at 10,000 thread starts per second on one slot, the 48-bit generation
   takes 892 years to exhaust. The kernel thread has a dedicated static slot,
@@ -1664,14 +1667,13 @@ rules.
   (`wait_links[0]` for user threads, `KernelSlot::walk_cursor` for the kernel
   thread) between holds; foreign walks, drains, counts, and `is_empty` skip
   markers, while `Drop` requires no markers to remain.
-  Live threads of a process are derived as generational `ThreadPlace` values
-  from `ProcessLocal::threads` (at most 16 members). Processes are no longer
-  capped at 32 unsettled places: live and unsettled processes with address spaces
-  are bounded by the 128-root registry (`MAX_ADDRESS_SPACES = 128`), started
-  threads by `KERNEL_STACK_SLOTS` (32 until later pieces), and settled processes
-  kept alive by handles by the 2,048-object arena (`OBJECT_LIMIT = 2,048`). The
-  `delegate-negative` case checks both `process_create` and `spawn` against the
-  128-root limit.
+  Live threads of a process are visited in 16-member batches from its growable
+  chunk table (up to 256 members). Processes are no longer capped at 32
+  unsettled places: live and unsettled processes with address spaces are bounded
+  by the 128-root registry (`MAX_ADDRESS_SPACES = 128`), user threads by
+  `KERNEL_STACK_SLOTS = 1,024`, and settled processes kept alive by handles by
+  the 2,048-object arena (`OBJECT_LIMIT = 2,048`). The `delegate-negative` case
+  checks both `process_create` and `spawn` against the 128-root limit.
 - **W1. A wait for a word compares and registers in one hold of `OBJECTS`, and a wake
   chooses from the waiters present at its first hold in bounded parts.** (`objects::word`, `syscall::atomic`)
   - The hold that finds the expected value in the word registers the thread. So a

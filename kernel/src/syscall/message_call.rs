@@ -26,7 +26,7 @@ use crate::memory::heap::Growth;
 use crate::objects::jobs::{IpcCharge, IpcPayer, IpcRecord, IpcUsage};
 use crate::objects::wait::CallError;
 use crate::objects::{
-    self, CallCleanup, ObjectArena, arena_error, drop_reference, wait_set::signal,
+    self, CallCleanup, MemberIndex, ObjectArena, arena_error, drop_reference, wait_set::signal,
 };
 use crate::process::with_handle_state;
 use crate::scheduler::{self, Block, RunningClaim, ThreadPlace};
@@ -68,11 +68,11 @@ fn begin(
     caller: ObjectId,
     handle: Handle,
     call: (u64, u64, &mut Option<Outputs>),
-) -> Result<ObjectId, CallError> {
+) -> Result<(MemberIndex, ObjectId), CallError> {
     let mut effects = SendEffects::EMPTY;
-    let thread = start(caller, handle, (call, &mut effects))?;
+    let member = start(caller, handle, (call, &mut effects))?;
     effects.release();
-    Ok(thread)
+    Ok(member)
 }
 
 #[inline(never)]
@@ -80,7 +80,7 @@ fn start(
     caller: ObjectId,
     handle: Handle,
     ((pointer, deadline, reply), effects): ((u64, u64, &mut Option<Outputs>), &mut SendEffects),
-) -> Result<ObjectId, CallError> {
+) -> Result<(MemberIndex, ObjectId), CallError> {
     let mut requests = [Request::EMPTY; MESSAGE_HANDLES];
     let (request, requests) = prepare(
         (caller, handle),
@@ -109,10 +109,10 @@ fn start(
 #[inline(never)]
 fn finish_call(
     caller: ObjectId,
-    thread: ObjectId,
+    member: (MemberIndex, ObjectId),
     (deadline, output, first_park): (u64, &Outputs, Option<Block>),
 ) -> Result<u64, CallError> {
-    let continuation = continue_local(caller, thread, (output, first_park));
+    let continuation = continue_local(caller, member, (output, first_park));
     let delivered = match continuation {
         Ok(()) => Ok(()),
         Err(reason) => {
@@ -120,10 +120,10 @@ fn finish_call(
             local::counts::record(&local::counts::DELIVERIES, Err(reason));
             #[cfg(not(feature = "test-smp-ipc"))]
             let _ = reason;
-            complete_before(caller, deadline, |round| reply_round(round, thread, output))
+            complete_before(caller, deadline, |round| reply_round(round, member, output))
         }
     };
-    finish(caller, thread, continuation);
+    finish(caller, member, continuation);
 
     match delivered {
         Ok(()) => Ok(0),
@@ -249,7 +249,7 @@ struct Input<'a> {
 fn request_round(
     round: &mut Round<'_>,
     (input, effects): (&Input<'_>, &mut SendEffects),
-) -> Result<ObjectId, Stop> {
+) -> Result<(MemberIndex, ObjectId), Stop> {
     let caller = input.caller;
     let (end, binding) = round.handles.native(round.arena, (input.handle, ACCESS))?;
     let space = round.memory.lock_space(round.arena)?;
@@ -325,10 +325,14 @@ fn request_round(
         return Err(AxiomError::TimedOut.into());
     }
 
+    let member = (round.identity.member_index, thread);
     if prepare_reference {
         round.handles.lend_reference(round.arena, (binding, thread));
     }
-    let cleanup = round.local.reply_cleanup(thread);
+    let cleanup = round
+        .local
+        .reply_cleanup_at(member)
+        .unwrap_or_else(|| panic!("a call lost its process membership"));
     assert!(cleanup.is_none(), "thread already registered call cleanup");
     let cleanup = cleanup.insert(CallCleanup {
         call: record,
@@ -359,11 +363,11 @@ fn request_round(
     pair.check_commit(ticket);
     drop(pair);
     drop(space);
-    wake_moves(round, caller, (input.requests, &transfers, effects));
+    wake_moves(round, (input.requests, &transfers, effects));
     signal(round.arena, route.peer, Conditions::READABLE);
     #[cfg(any(feature = "test-ipc", feature = "test-netd", feature = "test-services"))]
     crate::tests::after_call_commit(round.arena, caller, (route.peer, id));
-    Ok(thread)
+    Ok(member)
 }
 
 struct RequestDraft {
@@ -464,7 +468,7 @@ fn allocate_reply(
 #[inline(never)]
 fn continue_local(
     caller: ObjectId,
-    thread: ObjectId,
+    member: (MemberIndex, ObjectId),
     (output, first_park): (&Outputs, Option<Block>),
 ) -> Result<(), Fallback> {
     if output.capacity != 0 {
@@ -474,7 +478,7 @@ fn continue_local(
     if let Some(block) = first_park {
         park_local(block);
     }
-    while let Some(block) = continue_round((caller, thread), output, &mut linked)? {
+    while let Some(block) = continue_round((caller, member), output, &mut linked)? {
         park_local(block);
     }
     #[cfg(feature = "test-smp-ipc")]
@@ -494,12 +498,13 @@ fn park_local(block: Block) {
 
 #[inline(never)]
 fn continue_round(
-    (caller, thread): (ObjectId, ObjectId),
+    (caller, member): (ObjectId, (MemberIndex, ObjectId)),
     output: &Outputs,
     linked: &mut bool,
 ) -> Result<Option<Block>, Fallback> {
     let claim = RunningClaim::current();
     let running = claim.matching(caller).ok_or(Fallback::Claim)?;
+    let (_, thread) = member;
     debug_assert_eq!(running.identity.thread, thread);
     #[cfg(feature = "job-recount")]
     let _active = ipc::recount::Activity::enter();
@@ -511,7 +516,7 @@ fn continue_round(
     let space = memory.lock_local();
     let active = state
         .local
-        .active_call(thread)
+        .active_call_at(member)
         .unwrap_or_else(|| panic!("committed call lost its owner"));
     let mut call = active.lock();
     #[cfg(feature = "test-smp-ipc")]
@@ -569,16 +574,20 @@ fn reply_bytes<'a>(call: &'a Call, reply: &calls::Reply) -> (&'a [u8], [u8; Mess
 /// Waits for the reply and delivers it, in one hold if its pages are there. From
 /// here on only the record of the call and its deadline count.
 #[inline(never)]
-fn reply_round(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<(), Stop> {
+fn reply_round(
+    round: &mut Round<'_>,
+    member: (MemberIndex, ObjectId),
+    output: &Outputs,
+) -> Result<(), Stop> {
     let mut call = round
         .local
-        .active_call(thread)
+        .active_call_at(member)
         .unwrap_or_else(|| panic!("committed call lost its owner"))
         .lock();
     match call.phase {
         Phase::Arrived(_) => {
             drop(call);
-            return deliver(round, thread, output);
+            return deliver(round, member, output);
         }
         Phase::Failed => return Err(AxiomError::OutcomeUnknown.into()),
         Phase::Waiting => {}
@@ -597,7 +606,11 @@ fn reply_round(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Res
 }
 
 #[inline(never)]
-fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<(), Stop> {
+fn deliver(
+    round: &mut Round<'_>,
+    member: (MemberIndex, ObjectId),
+    output: &Outputs,
+) -> Result<(), Stop> {
     let space = round.memory.lock_space(round.arena)?;
     let bytes = space.check(&output.bytes)?;
     let records = space.check(&output.records)?;
@@ -606,8 +619,8 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
     let copy = space.copy_space(&round.memory.ready_past_deadline()?);
     let cleanup = round
         .local
-        .reply_cleanup(thread)
-        .as_mut()
+        .reply_cleanup_at(member)
+        .and_then(Option::as_mut)
         .unwrap_or_else(|| panic!("delivery lost its reservation"));
     let mut call = cleanup.call.lock();
     #[cfg(feature = "test-smp-ipc")]
@@ -657,13 +670,13 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
 /// Takes the call back. A thread that is marked does this too, because nobody does it for
 /// a stopped one.
 #[inline(never)]
-fn finish(caller: ObjectId, thread: ObjectId, continuation: Result<(), Fallback>) {
+fn finish(caller: ObjectId, member: (MemberIndex, ObjectId), continuation: Result<(), Fallback>) {
     let mut references = [None; 1 + MESSAGE_HANDLES];
     let owner = match continuation {
-        Ok(()) => take_local_owner(caller, (thread, &mut references)),
+        Ok(()) => take_local_owner(caller, (member, &mut references)),
         Err(_) => objects::with_objects(|arena, _| {
             with_handle_state(arena, caller, |_, state| {
-                Ok::<_, AxiomError>(calls::take(state, (thread, &mut references)))
+                Ok::<_, AxiomError>(calls::take(state, (member, &mut references)))
             })
             .ok()
             .flatten()
@@ -686,7 +699,7 @@ fn finish(caller: ObjectId, thread: ObjectId, continuation: Result<(), Fallback>
                 .process
                 .lock()
                 .handles
-                .return_reference((handle, end.id()), thread)
+                .return_reference((handle, end.id()), member.1)
         });
     if !returned {
         objects::release_handle(end);
@@ -699,7 +712,7 @@ fn finish(caller: ObjectId, thread: ObjectId, continuation: Result<(), Fallback>
 fn take_local_owner(
     caller: ObjectId,
     call: (
-        ObjectId,
+        (MemberIndex, ObjectId),
         &mut [Option<objects::HandleRef>; 1 + MESSAGE_HANDLES],
     ),
 ) -> Option<calls::DetachedCall> {

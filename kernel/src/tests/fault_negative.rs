@@ -18,7 +18,7 @@ use crate::arch::testing::{
     invalid_fault_registers, resume_at,
 };
 use crate::objects::{self, ProcessState, reaper};
-use crate::process::usermode::UserContext;
+use crate::process::usermode::{TakenStacks, UserContext};
 use crate::process::{self, UserReturn};
 use crate::scheduler::{self, Block, ThreadState};
 use crate::tests::checks::Checks;
@@ -745,7 +745,9 @@ fn full_port() {
 
     let first_labels = fill(&mut a, 15);
     let second_labels = fill(&mut b, 14);
+    let taken = TakenStacks::all_but(0);
     assert_eq!(p.create_thread(), Err(AxiomError::OutOfMemory));
+    drop(taken);
 
     let (old, _) = receive(&mut p, port).expect("head of full port");
     assert_eq!(old.thread, *first_labels.first().expect("first label"));

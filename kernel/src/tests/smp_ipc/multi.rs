@@ -600,7 +600,6 @@ fn grant_read(proxy: &Proxy, target_id: object_arena::ObjectId) -> Handle {
 }
 
 fn forty_waiters_on_four_cpus(checks: &mut Checks) {
-    let _stacks = process::usermode::TestStackPool::new(16);
     let ((mut target, _), target_place) = Proxy::on_cpu(cpu(1), &[]);
     let target_id = process::object_id(target.process()).expect("target id");
     let mut waiters: Vec<(Proxy, Vec<_>, [u64; 5])> = [13_usize, 13, 11]
@@ -646,7 +645,7 @@ fn forty_waiters_on_four_cpus(checks: &mut Checks) {
         }
     }
     drop((waiters, target, placements, target_place));
-    while scheduler::allocated_slots() != 0 {
+    while scheduler::allocated_slots() != 0 || process::usermode::reclaim_ready() {
         scheduler::run_ready();
     }
     assert_eq!(registrations(), 0);
@@ -654,7 +653,6 @@ fn forty_waiters_on_four_cpus(checks: &mut Checks) {
 }
 
 fn two_hundred_seventy_threads(checks: &mut Checks) {
-    let _stacks = process::usermode::TestStackPool::new(256);
     let (mut target, _) = Proxy::for_version(version::CURRENT, &[]);
     let target_id = process::object_id(target.process()).expect("target id");
     // 17 processes x 16 threads = 272 threads across >= 18 slabs (> 16 slabs).
@@ -724,7 +722,7 @@ fn two_hundred_seventy_threads(checks: &mut Checks) {
     target2.post(syscall::EXIT, [0, 0, 0, 0, 0]);
     assert_eq!(target2.end(), UserReturn::Exited(0));
     drop((groups, target, target2));
-    while scheduler::allocated_slots() != 0 {
+    while scheduler::allocated_slots() != 0 || process::usermode::reclaim_ready() {
         scheduler::run_ready();
     }
     assert_eq!(registrations(), 0);

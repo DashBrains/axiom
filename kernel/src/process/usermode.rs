@@ -61,8 +61,8 @@ pub(crate) const IDLE_STACK_SLOTS: usize = MAX_CPUS - 1;
 pub(crate) const USER_STACK_SLOTS: usize = crate::scheduler::USER_THREADS;
 const SLOT_WORDS: usize = USER_STACK_SLOTS / u64::BITS as usize;
 const _: () = assert!(USER_STACK_SLOTS.is_multiple_of(u64::BITS as usize));
-/// Program-visible user thread stack cap until piece 4 widens IPC counters.
-pub(crate) const KERNEL_STACK_SLOTS: usize = 32;
+/// Program-visible user thread stack cap (matching the scheduler directory).
+pub(crate) const KERNEL_STACK_SLOTS: usize = USER_STACK_SLOTS;
 /// Spare stacks that stay mapped for the next threads after a reclaim.
 pub(crate) const SPARE_STACKS: usize = 8;
 /// Stacks unmapped together for one confirmation of all CPUs. The reaper starts
@@ -165,10 +165,14 @@ pub(crate) fn init() -> Result<(), AxiomError> {
             KERNEL_STACK_PAGES,
         )?;
     }
-    let first_user = kernel_stack_region_base(0) + user::PAGE_SIZE;
-    let end_user = kernel_stack_region_base(KERNEL_STACK_SLOTS - 1) + user::PAGE_SIZE;
-    if first_user / LEAF_TABLE_BYTES as u64 != end_user / LEAF_TABLE_BYTES as u64 {
-        memory::prepare_kernel_stack_table(end_user)?;
+    let first_leaf =
+        (kernel_stack_region_base(0) + user::PAGE_SIZE) & !(LEAF_TABLE_BYTES as u64 - 1);
+    let last_leaf = (kernel_stack_region_base(KERNEL_STACK_SLOTS - 1) + user::PAGE_SIZE)
+        & !(LEAF_TABLE_BYTES as u64 - 1);
+    let mut leaf = first_leaf;
+    while leaf <= last_leaf {
+        memory::prepare_kernel_stack_table(leaf)?;
+        leaf += LEAF_TABLE_BYTES as u64;
     }
     let slot = KERNEL_STACKS
         .lock()
@@ -195,10 +199,6 @@ pub(super) fn kernel_stack_base(slot: usize) -> u64 {
 
 /// Top of user kernel stack `slot`.
 pub(crate) fn kernel_stack_top(slot: usize) -> u64 {
-    #[cfg(any(feature = "test-smp-ipc", feature = "test-threads-negative"))]
-    if slot >= test_stacks::BASE {
-        return test_stacks::top(slot);
-    }
     kernel_stack_region_base(slot) + (KERNEL_STACK_PAGES + 1) * user::PAGE_SIZE
 }
 
@@ -223,15 +223,6 @@ pub(crate) fn allocate_kernel_stack(mode: AllocateMode) -> Result<AllocatedStack
     let slot = {
         let mut pool = KERNEL_STACKS.lock();
         if pool.in_use + pool.taken >= KERNEL_STACK_SLOTS {
-            drop(pool);
-            #[cfg(any(feature = "test-smp-ipc", feature = "test-threads-negative"))]
-            {
-                return test_stacks::allocate().map(|slot| AllocatedStack {
-                    slot,
-                    from_cache: false,
-                });
-            }
-            #[cfg(not(any(feature = "test-smp-ipc", feature = "test-threads-negative")))]
             return Err(AxiomError::OutOfMemory);
         }
         if let Some(slot) = pool.pop_spare() {
@@ -273,11 +264,6 @@ pub(crate) fn allocate_kernel_stack(mode: AllocateMode) -> Result<AllocatedStack
 /// Returns a user kernel stack slot to the spare stacks.
 /// Caller must already have transferred the stack charge into `stack_cache`.
 pub(crate) fn release_kernel_stack(slot: usize) {
-    #[cfg(any(feature = "test-smp-ipc", feature = "test-threads-negative"))]
-    if slot >= test_stacks::BASE {
-        test_stacks::free(slot);
-        return;
-    }
     #[cfg(feature = "qemu-test")]
     super::stack_room::scan_user_stack(slot);
 
@@ -436,101 +422,6 @@ pub(crate) fn spare_stack_count() -> usize {
 pub(crate) fn kernel_stacks_in_use() -> u32 {
     let pool = KERNEL_STACKS.lock();
     u32::try_from(pool.in_use + pool.taken).unwrap_or(u32::MAX)
-}
-
-#[cfg(any(feature = "test-smp-ipc", feature = "test-threads-negative"))]
-pub(crate) use test_stacks::TestStackPool;
-
-#[cfg(any(feature = "test-smp-ipc", feature = "test-threads-negative"))]
-mod test_stacks {
-    use alloc::{boxed::Box, vec::Vec};
-    use core::mem::MaybeUninit;
-
-    use abi::AxiomError;
-
-    use super::{KERNEL_STACK_BYTES, USER_STACK_SLOTS};
-    use crate::memory::heap;
-    use crate::synchronization::{Lock, LockName};
-
-    pub(super) const BASE: usize = USER_STACK_SLOTS;
-
-    #[repr(align(16))]
-    struct StackBuf {
-        _bytes: [u8; KERNEL_STACK_BYTES],
-    }
-
-    static POOL: Lock<Vec<(u64, bool)>> = Lock::new(LockName::KernelStacks, Vec::new());
-
-    /// Test-owned heap kernel stacks extending the fixed 32-stack boot pool
-    /// while a large-thread test runs.
-    pub(crate) struct TestStackPool {
-        _backing: Vec<Box<MaybeUninit<StackBuf>>>,
-    }
-
-    impl TestStackPool {
-        pub(crate) fn new(count: usize) -> Self {
-            let mut backing = Vec::with_capacity(count);
-            let mut entries = Vec::with_capacity(count);
-            for _ in 0..count {
-                let buf: Box<MaybeUninit<StackBuf>> =
-                    heap::provision(KERNEL_STACK_BYTES, Box::try_new_uninit)
-                        .unwrap_or_else(|_| panic!("provision test kernel stack"));
-                entries.push((buf.as_ptr() as u64 + KERNEL_STACK_BYTES as u64, false));
-                backing.push(buf);
-            }
-            // Leave headroom in the heap for infallible test Vec allocations.
-            let spare: Box<MaybeUninit<[u8; 64 * 1024]>> =
-                heap::provision(64 * 1024, Box::try_new_uninit)
-                    .unwrap_or_else(|_| panic!("provision test heap headroom"));
-            drop(spare);
-            let mut pool = POOL.lock();
-            assert!(pool.is_empty(), "nested TestStackPool");
-            *pool = entries;
-            Self { _backing: backing }
-        }
-    }
-
-    impl Drop for TestStackPool {
-        fn drop(&mut self) {
-            let entries = {
-                let mut pool = POOL.lock();
-                assert!(
-                    pool.iter().all(|&(_, in_use)| !in_use),
-                    "test kernel stack leaked"
-                );
-                core::mem::take(&mut *pool)
-            };
-            drop(entries);
-        }
-    }
-
-    pub(super) fn allocate() -> Result<usize, AxiomError> {
-        let mut pool = POOL.lock();
-        let index = pool
-            .iter()
-            .position(|&(_, in_use)| !in_use)
-            .ok_or(AxiomError::OutOfMemory)?;
-        if let Some((_, in_use)) = pool.get_mut(index) {
-            *in_use = true;
-        }
-        Ok(BASE + index)
-    }
-
-    pub(super) fn free(slot: usize) {
-        let mut pool = POOL.lock();
-        if let Some((_, in_use)) = pool.get_mut(slot - BASE) {
-            assert!(*in_use, "test kernel stack freed twice");
-            *in_use = false;
-        }
-    }
-
-    pub(super) fn top(slot: usize) -> u64 {
-        let index = slot - BASE;
-        POOL.lock()
-            .get(index)
-            .unwrap_or_else(|| panic!("test kernel stack {index} out of range"))
-            .0
-    }
 }
 
 /// Kernel stack slots that a test takes away from the threads, so that few are
