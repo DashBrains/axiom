@@ -49,6 +49,8 @@ const READ_ONLY: u64 = CODE_BASE;
 pub(super) fn run() {
     let mut c = Checks::new("threads-negative");
     warm_up();
+    // The heap keeps the frames that it grows by, so it grows before the count.
+    drop(TestStackPool::new(PROCESS_THREADS));
     let baseline = resources();
 
     for (name, group) in [
