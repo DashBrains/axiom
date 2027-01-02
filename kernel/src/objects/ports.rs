@@ -36,12 +36,13 @@ pub(crate) fn ranges(grants: Ranges) -> PortRanges {
     grants.map(|grant| grant.map(|grant| grant.range))
 }
 
-/// Copies the grants to the driver's live threads. It takes the driver's process
-/// lock, so no caller may hold one.
+/// Copies the grants to the driver's live threads in batches. It takes the
+/// driver's process lock, so no caller may hold one.
 #[inline(never)]
 fn publish(arena: &ObjectArena, driver: ObjectId, ranges: PortRanges) {
-    let live = crate::process::live_threads(arena, driver);
-    scheduler::set_ports(driver, live.as_slice(), ranges);
+    crate::process::for_each_live_batch(arena, driver, |batch| {
+        scheduler::set_ports(driver, batch, ranges);
+    });
 }
 
 #[inline]

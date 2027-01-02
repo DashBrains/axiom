@@ -837,7 +837,7 @@ fn withdraw(address: pci::Address) -> bool {
             match waiting.access {
                 WithdrawAccess::Ports { .. } => withdrawal.port_root = None,
                 WithdrawAccess::Registers { space, range } => {
-                    if !process::live_threads(arena, withdrawal.driver).is_empty()
+                    if process::has_live_threads(arena, withdrawal.driver)
                         && let Err(error) =
                             address_space::finish_withdrawal(arena, space, range.span)
                     {
@@ -869,7 +869,7 @@ fn withdraw_entries(arena: &mut ObjectArena, address: pci::Address) -> Option<Wi
         return Some(WithdrawStep::Begin { object, access });
     }
 
-    let step = if process::live_threads(arena, driver).is_empty() {
+    let step = if !process::has_live_threads(arena, driver) {
         WithdrawalStep::Done
     } else {
         process::address_space_id(arena, driver)

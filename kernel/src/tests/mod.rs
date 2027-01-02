@@ -344,7 +344,7 @@ mod tcp;
 #[cfg(feature = "test-thread-program")]
 mod thread_program;
 #[cfg(feature = "test-threads")]
-mod threads;
+pub(crate) mod threads;
 #[cfg(feature = "test-threads")]
 mod threads_beside;
 #[cfg(feature = "test-threads-negative")]

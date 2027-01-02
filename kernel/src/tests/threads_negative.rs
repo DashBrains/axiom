@@ -22,7 +22,9 @@ use crate::arch::paging::PageChange;
 use crate::arch::testing::programs::Program;
 use crate::arch::user::{THREAD_SET_POINTER, ThreadStart};
 use crate::objects::{self, PROCESS_THREADS};
-use crate::process::usermode::{CODE_BASE, KERNEL_STACK_SLOTS, TakenStacks, kernel_stacks_in_use};
+use crate::process::usermode::{
+    CODE_BASE, KERNEL_STACK_SLOTS, TakenStacks, TestStackPool, kernel_stacks_in_use,
+};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{Fillers, is_waiting, registrations, resources, turns_until, warm_up};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw, start_of};
@@ -35,7 +37,7 @@ const KIND: AxiomError = AxiomError::WrongKind;
 const DENIED: AxiomError = AxiomError::AccessDenied;
 const FULL: AxiomError = AxiomError::OutOfMemory;
 const REFUSED: AxiomError = AxiomError::PageUnavailable;
-const _: () = assert!(PROCESS_THREADS == 16 && KERNEL_STACK_SLOTS == 32);
+const _: () = assert!(PROCESS_THREADS == 256 && KERNEL_STACK_SLOTS == 32);
 
 /// A page that nothing is mapped at.
 const HOLE: u64 = user::WINDOW_START;
@@ -131,36 +133,38 @@ fn create(c: &mut Checks) {
     c.check("thread_create with a process, or a flag")
         .equals(bad.map(&mut call), [Err(STALE), Err(INVALID), Err(INVALID)]);
 
-    // With the first thread, 15 created ones are all that a process can have.
-    let created: Vec<_> = (1..PROCESS_THREADS)
+    // With the first thread, 255 created ones are all that a process can have.
+    let before = kernel_stacks_in_use();
+    let stacks = TestStackPool::new(PROCESS_THREADS);
+    let mut created: Vec<_> = (1..PROCESS_THREADS)
         .map(|_| p.create_thread().expect("thread_create"))
         .collect();
     let full = (p.create_thread(), p.call(syscall::THREAD_SELF, [0; 5]));
-    c.check("a process has at most 16 threads, also with a free handle")
+    c.check("a process has at most 256 threads, also with a free handle")
         .equals((full.0, full.1.is_ok()), (Err(FULL), true));
     p.close(handle(full.1.expect("thread_self")))
         .expect("close");
     let mut call = |args| p.call(syscall::THREAD_CREATE, args);
     c.check("a flag is looked at before the limits")
         .equals(bad.map(&mut call), [Err(STALE), Err(INVALID), Err(INVALID)]);
-    for thread in created {
-        p.close(thread).expect("close");
-    }
 
-    let before = kernel_stacks_in_use();
-    let mut live: Vec<_> = (1..PROCESS_THREADS).map(|_| p.sibling()).collect();
+    // Replace one created thread with a live thread at the 256-thread cap.
+    p.close(created.pop().expect("a created thread"))
+        .expect("close");
+    let mut live = p.sibling();
     let refused = p.create_thread();
-    // A stopped thread that a handle names is no longer one of the 16.
-    let mut last = live.pop().expect("a thread");
-    last.post(syscall::THREAD_EXIT, [0; 5]);
-    let args = [raw(last.thread), FOREVER, DATA, 0, 0];
+    // A stopped thread that a handle names is no longer one of the 256.
+    live.post(syscall::THREAD_EXIT, [0; 5]);
+    let args = [raw(live.thread), FOREVER, DATA, 0, 0];
     p.call(syscall::THREAD_WAIT, args).expect("thread_wait");
     let again = p.create_thread();
     c.check("live threads count, and one that has stopped does not")
         .equals((refused, again.is_ok()), (Err(FULL), true));
     p.close(again.expect("thread_create")).expect("close");
-    drop(live);
-    drop(p);
+    for thread in created {
+        p.close(thread).expect("close");
+    }
+    drop((live, p, stacks));
     c.check("their slots are free with the process")
         .equals(kernel_stacks_in_use(), before - 1);
 

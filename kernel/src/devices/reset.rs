@@ -288,7 +288,7 @@ pub(crate) mod hooks {
     pub(crate) fn look(arena: &ObjectArena) {
         let [.., process] = &WATCHED;
         let process = u32::try_from(process.load(Ordering::Relaxed)).unwrap_or(u32::MAX);
-        let is_live = !process::live_threads(arena, ObjectId::from_raw(process)).is_empty();
+        let is_live = process::has_live_threads(arena, ObjectId::from_raw(process));
         let entries = if is_live { watched_entries() } else { 0 };
         REACHABLE.store(entries, Ordering::Relaxed);
     }

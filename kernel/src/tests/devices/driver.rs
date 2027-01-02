@@ -478,8 +478,15 @@ fn held(process: ObjectId) -> (usize, [usize; 3]) {
 
 /// The slot of the only thread of a process.
 fn slot_of(process: ObjectId) -> usize {
-    let live = with_objects(|arena, _| process::live_threads(arena, process));
-    live.as_slice().first().expect("its thread").index()
+    let mut slot = None;
+    with_objects(|arena, _| {
+        process::for_each_live_batch(arena, process, |places| {
+            if slot.is_none() {
+                slot = places.first().map(|place| place.index());
+            }
+        });
+    });
+    slot.expect("its thread")
 }
 
 fn copies(c: &mut Checks, disk: &mut Disk) {

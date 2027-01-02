@@ -1228,9 +1228,13 @@ and `handles` QEMU cases check these rules.
     The `linux-applets` and `linux-startup` cases perform the same resource
     check after every fresh guest.
 - **O8. A thread takes a slot until it has stopped, and an object while it is
-  named.** At most 32 user threads exist, and 16 in one process
-  (`KERNEL_STACK_SLOTS`, `PROCESS_THREADS`). Created and live ones count, and those
-  that the reaper has not reached.
+  named.** At most 32 user threads exist system-wide, and up to 256 in one
+  process (`KERNEL_STACK_SLOTS`, `PROCESS_THREADS`). Created and live ones
+  count, and those that the reaper has not reached. Each process stores its
+  members and their preallocated call-cleanup slots in 16-member chunks; every
+  indexed lookup checks the thread's `ObjectId`, and `process::end`,
+  `handles_changed`, `ports::publish`, and `calls::revoke` walk members in
+  16-slot batches.
   - A thread is created, live, or stopped, and never goes back. `thread_start`
     changes the state in the hold that has checked it, so one of two callers
     starts the thread and the other gets `AlreadyExists`.
@@ -1262,8 +1266,9 @@ and `handles` QEMU cases check these rules.
 - **J1. The root ledger observes ownership.** Every live arena slot and each
   boxed process, thread, and wait-set record contributes its layout size
   once. A process also contributes the control with its lock, table header,
-  membership and reference counts, and its array of call owners and reply
-  reservations. The kernel pays for free and retired arena slots, vacant scheduler slab slots,
+  membership and reference counts, its initial 16-member thread and call-cleanup
+  chunk, and any growth chunks charged to its job until the process is gone. The
+  kernel pays for free and retired arena slots, vacant scheduler slab slots,
   and the installed heap backing of the root registry. The ledger also counts the
   kernel stack, scheduler slot, and fault record of each
   thread while it owns them. Each memory object contributes its supplied

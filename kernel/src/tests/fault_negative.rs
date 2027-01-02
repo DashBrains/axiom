@@ -1275,11 +1275,9 @@ fn reaper_turns() {
         );
         reaper::run_one_step();
     }
-    assert!(objects::with_objects(|arena, _| process::live_threads(
-        arena,
-        thread_process
-    )
-    .is_empty()));
+    assert!(!objects::with_objects(|arena, _| {
+        process::has_live_threads(arena, thread_process)
+    }));
     assert!(objects::with_objects(|arena, _| process::is_settled(
         arena, ended_id
     )));
