@@ -30,6 +30,39 @@ dependency is added.
   in debug and release and `tools/ci.sh checks` run on the pull request.
 - Next: M45 step 10b, piece 2 (watcher cap) not started.
 
+## M44 object locks, step 6h. Clear the sticky wake under its owner
+
+Complete. The claimant clears its slot's atomic wake bit under the
+registration owner. `scheduler/mod.rs` stores and resets the bit.
+`scheduler/switch.rs` checks it when choosing and finishing a switch.
+The scheduler still validates the full generation before a remote wake.
+ADR 0071 and S6 record the ordering. No dependencies changed.
+
+With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, the following passed
+in release and in debug with default debug info.
+
+```sh
+/bin/bash tools/test-serial.sh smp smp-ipc smp-holds smp-stress threads futex \
+  thread-program waitset msg-call ipc stop tickets tickets-stop fpu-preempt linux-applets
+```
+
+Debug also passed `msg limits delegate-spawn exceptions` in the same run.
+Debug ran 31 boots. Release ran 18 across two runs. The disk guard
+stopped release after ten cases, and the last five passed after cleaning
+the build output. `/bin/bash tools/ci.sh checks` passed. A deliberate late clear in a scratch build failed the early-wake
+assertion in `smp-ipc`. `msg-call` passed its reused-slot check.
+
+The one-vCPU release TCG echo went from 13,292 to 13,266 guest instructions
+and from ten to eight Scheduler tickets, with zero OBJECTS holds. The
+extra switch through the boot thread accounts for two tickets above the
+six-ticket goal. The two private futex handoffs went from 7,027 to 7,039
+instructions and retained twelve Scheduler and six OBJECTS tickets.
+
+The local call validates reply mappings even when their pages are absent.
+The measured echo with that change takes 13,262 instructions and eight
+Scheduler tickets. Debug `/bin/bash tools/test-serial.sh smp-ipc msg-call`
+passed in three boots. Four deliberate regressions hit the expected checks.
+
 ## M44 object locks, step 6g part 2. Local native call start
 
 Complete. An eligible native call validates under Process and Space, stages

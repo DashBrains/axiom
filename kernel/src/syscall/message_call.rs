@@ -46,6 +46,10 @@ pub(super) fn call(caller: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
     let local = start_local::start((caller, handle), (pointer, deadline, &mut reply));
     #[cfg(feature = "test-smp-ipc")]
     local::counts::record(&local::counts::STARTS, local.map(|_| ()));
+    #[cfg(feature = "test-msg-call")]
+    if local.is_ok() {
+        crate::tests::record_local_start();
+    }
     let (thread, first_park) = match local {
         Ok((thread, block)) => (thread, Some(block)),
         Err(_) => (

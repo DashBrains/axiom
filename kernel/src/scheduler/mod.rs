@@ -226,7 +226,6 @@ impl QueueLink {
 struct SlotInner {
     generation: u64,
     pub(super) state: ThreadState,
-    is_woken: bool,
     page_wait: PageWait,
     pub(super) mark: Option<ThreadEnd>,
     ports: PortRanges,
@@ -240,7 +239,6 @@ impl SlotInner {
         Self {
             generation,
             state: ThreadState::Free,
-            is_woken: false,
             page_wait: PageWait::None,
             mark: None,
             ports: [None; 8],
@@ -250,17 +248,17 @@ impl SlotInner {
         }
     }
 
-    pub(super) fn is_over(&self, block: Block) -> bool {
+    pub(super) fn is_over(&self, slot: &ThreadSlot, block: Block) -> bool {
         if matches!(block, Block::CleanupTurn { .. }) {
             return block.holds();
         }
-        self.is_woken || self.mark.is_some() || block.holds()
+        slot.woken.load(Ordering::Relaxed) || self.mark.is_some() || block.holds()
     }
 
-    pub(super) fn can_run(&self) -> bool {
+    pub(super) fn can_run(&self, slot: &ThreadSlot) -> bool {
         match self.state {
             ThreadState::Runnable => true,
-            ThreadState::Blocked(block) => self.is_over(block),
+            ThreadState::Blocked(block) => self.is_over(slot, block),
             ThreadState::Free | ThreadState::Running | ThreadState::Stopped(_) => false,
         }
     }
@@ -282,6 +280,9 @@ struct ThreadSlot {
     #[cfg(feature = "qemu-test")]
     switch_ins: AtomicU64,
     marks: AtomicU8,
+    // The claimant can clear this under its readiness owner. Remote writers
+    // validate the generation and publish under SCHEDULER.
+    woken: AtomicBool,
     foreign: AtomicBool,
     port_hint: AtomicU32,
     caller: Published,
@@ -427,8 +428,8 @@ static SCHEDULER: Lock<Scheduler> = Lock::new(
 ///    value into `polled_seen_epoch` only under `SCHEDULER` after the walk.
 ///    Any signal raised during or after the walk raises the counter above the
 ///    saved value so the next switch walks `polled` again.
-/// 3. Parking checks `is_over(block)` directly under `SCHEDULER` (bypassing
-///    `polled_seen_epoch`), and `switch::finish` checks `can_run()` directly
+/// 3. Parking checks `is_over` directly under `SCHEDULER` (bypassing
+///    `polled_seen_epoch`), and `switch::finish` checks `can_run` directly
 ///    after dropping a thread's leaving claim. A ready waiter that was still
 ///    claimed by another CPU during a walk is therefore picked up by `finish`.
 static POLLED_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -456,40 +457,45 @@ impl Scheduler {
         unsafe { &mut *slot.inner.get() }
     }
 
-    /// Mutable access to a user slot's scheduler-owned fields.
-    /// Safe because `&mut self` proves `SCHEDULER` is held exclusively.
     #[inline(always)]
-    pub(super) fn inner_mut(&mut self, index: usize) -> Option<&mut SlotInner> {
+    fn slot(&self, index: usize) -> Option<&'static ThreadSlot> {
         let slab_ptr = SLABS.get(index >> 4)?.load(Ordering::Relaxed);
         if slab_ptr.is_null() {
             return None;
         }
-        // SAFETY: `SCHEDULER` is held exclusively, so published slabs are visible and
-        // no other code touches `inner`.
-        let slot = unsafe { (&*slab_ptr).get(index & (SLAB_THREADS - 1))? };
-        // SAFETY: `&mut self` holds `SCHEDULER` exclusively.
-        Some(unsafe { &mut *slot.inner.get() })
+        // SAFETY: `SCHEDULER` makes published, permanently installed slabs visible.
+        unsafe { (&*slab_ptr).get(index & (SLAB_THREADS - 1)) }
+    }
+
+    #[inline(always)]
+    pub(super) fn inner_mut(&mut self, index: usize) -> Option<&mut SlotInner> {
+        Some(self.slot_inner_mut(self.slot(index)?))
+    }
+
+    #[inline(always)]
+    fn view(&self, index: usize) -> Option<(&SlotInner, &'static ThreadSlot)> {
+        let slot = self.slot(index)?;
+        // SAFETY: `&self` holds `SCHEDULER`; no mutable reference to `inner` exists.
+        Some((unsafe { &*slot.inner.get() }, slot))
     }
 
     #[inline(always)]
     pub(super) fn inner(&self, index: usize) -> Option<&SlotInner> {
-        let slab_ptr = SLABS.get(index >> 4)?.load(Ordering::Relaxed);
-        if slab_ptr.is_null() {
+        self.view(index).map(|(inner, _)| inner)
+    }
+
+    #[inline]
+    fn slot_for_place(&self, place: ThreadPlace) -> Option<&'static ThreadSlot> {
+        if !place.is_user() {
             return None;
         }
-        // SAFETY: `SCHEDULER` is held, so published slabs are visible and immutable here.
-        let slot = unsafe { (&*slab_ptr).get(index & (SLAB_THREADS - 1))? };
-        // SAFETY: `&self` holds `SCHEDULER`; no mutable reference to `inner` exists.
-        Some(unsafe { &*slot.inner.get() })
+        let (inner, slot) = self.view(place.index())?;
+        (inner.generation == place.generation()).then_some(slot)
     }
 
     #[inline]
     pub(super) fn inner_for_place_mut(&mut self, place: ThreadPlace) -> Option<&mut SlotInner> {
-        if !place.is_user() {
-            return None;
-        }
-        let inner = self.inner_mut(place.index())?;
-        (inner.generation == place.generation()).then_some(inner)
+        Some(self.slot_inner_mut(self.slot_for_place(place)?))
     }
 
     #[inline(always)]
@@ -608,9 +614,9 @@ impl Scheduler {
                 while cursor != NONE_NODE && promoted < PROMOTE_LIMIT {
                     let next = self.queue_link(cursor).next;
                     let index = usize::from(cursor);
-                    let (ready, deadline) = match self.inner(index) {
-                        Some(inner) => (
-                            inner.can_run() && self.claims.holder_at_index(index).is_none(),
+                    let (ready, deadline) = match self.view(index) {
+                        Some((inner, slot)) => (
+                            inner.can_run(slot) && self.claims.holder_at_index(index).is_none(),
                             match inner.state {
                                 ThreadState::Blocked(b) => b.deadline().unwrap_or(u64::MAX),
                                 ThreadState::Free
@@ -648,9 +654,9 @@ impl Scheduler {
                 while cursor != NONE_NODE && promoted < PROMOTE_LIMIT {
                     let next = self.queue_link(cursor).next;
                     let index = usize::from(cursor);
-                    let (ready, deadline) = match self.inner(index) {
-                        Some(inner) => (
-                            inner.can_run() && self.claims.holder_at_index(index).is_none(),
+                    let (ready, deadline) = match self.view(index) {
+                        Some((inner, slot)) => (
+                            inner.can_run(slot) && self.claims.holder_at_index(index).is_none(),
                             match inner.state {
                                 ThreadState::Blocked(b) => b.deadline().unwrap_or(u64::MAX),
                                 ThreadState::Free
@@ -683,11 +689,11 @@ impl Scheduler {
         let mut cursor = self.runnable.head;
         while cursor != NONE_NODE {
             let index = usize::from(cursor);
-            let Some(inner) = self.inner(index) else {
+            let Some((inner, slot)) = self.view(index) else {
                 break;
             };
             let next = inner.queue.next;
-            let can_run = inner.can_run();
+            let can_run = inner.can_run(slot);
             let state = inner.state;
             let place = inner.place(index);
             #[cfg(feature = "smp-user-hooks")]
@@ -721,7 +727,7 @@ impl Scheduler {
         core::iter::from_fn(move || {
             while cursor != NONE_NODE {
                 let index = usize::from(cursor);
-                let Some(inner) = self.inner(index) else {
+                let Some((inner, slot)) = self.view(index) else {
                     break;
                 };
                 cursor = inner.queue.next;
@@ -729,7 +735,7 @@ impl Scheduler {
                 if inner.placement.is_some_and(|target| target != _cpu) {
                     continue;
                 }
-                if inner.can_run() {
+                if inner.can_run(slot) {
                     return Some(inner.place(index));
                 }
             }
@@ -753,17 +759,18 @@ impl Scheduler {
         before_wake: &mut impl FnMut(&mut SlotInner),
     ) -> (bool, bool) {
         let index = place.index();
-        let Some(inner) = self.inner_for_place_mut(place) else {
+        let Some(slot) = self.slot_for_place(place) else {
             return (false, false);
         };
+        let inner = self.slot_inner_mut(slot);
         before_wake(inner);
-        inner.is_woken = true;
+        slot.woken.store(true, Ordering::Relaxed);
         let prev_kind = inner.queue.kind;
         if prev_kind == QueueKind::Runnable {
             return (true, false);
         }
         let blocked = matches!(inner.state, ThreadState::Blocked(_));
-        let ready = blocked && inner.can_run();
+        let ready = blocked && inner.can_run(slot);
         if !ready || self.claims.holder_at_index(index).is_some() {
             return (true, true);
         }
@@ -825,6 +832,7 @@ unsafe fn init_slot_in_place(slot: *mut ThreadSlot) {
     #[cfg(feature = "qemu-test")]
     init_field!(switch_ins, AtomicU64::new(0));
     init_field!(marks, AtomicU8::new(0));
+    init_field!(woken, AtomicBool::new(false));
     init_field!(foreign, AtomicBool::new(false));
     init_field!(port_hint, AtomicU32::new(0));
     init_field!(caller, Published::new());
@@ -948,17 +956,17 @@ pub(crate) fn release_created(place: ThreadPlace) {
     let mut scheduler = SCHEDULER.lock();
     let index = place.index();
     let next_gen = place.next_generation().generation();
-    let Some(inner) = scheduler.inner_for_place_mut(place) else {
+    let Some(slot) = scheduler.slot_for_place(place) else {
         panic!("releasing stale created place {place:?}");
     };
+    let inner = scheduler.slot_inner_mut(slot);
     assert_eq!(
         inner.state,
         ThreadState::Free,
         "only an unstarted slot uses release_created"
     );
-    if let Some(slot) = slot_ref(index) {
-        assert_links_unlinked(slot);
-    }
+    assert_links_unlinked(slot);
+    slot.woken.store(false, Ordering::Relaxed);
     #[cfg(feature = "smp-user-hooks")]
     let placement = inner.placement;
     *inner = SlotInner::free(next_gen);
@@ -1156,7 +1164,7 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
     };
     target.ports = ports;
     target.state = ThreadState::Runnable;
-    target.is_woken = false;
+    slot.woken.store(false, Ordering::Relaxed);
     target.page_wait = PageWait::None;
     target.mark = None;
     scheduler.live_slots += 1;
@@ -1176,14 +1184,14 @@ pub(crate) fn next_on(cpu: CpuIndex) -> Option<usize> {
         if scheduler.claims.holder_at_index(index).is_some() {
             return false;
         }
-        let Some(inner) = scheduler.inner(index) else {
+        let Some((inner, slot)) = scheduler.view(index) else {
             return false;
         };
         #[cfg(feature = "smp-user-hooks")]
         if inner.placement.is_some_and(|target| target != cpu) {
             return false;
         }
-        inner.can_run()
+        inner.can_run(slot)
     };
 
     for place in scheduler.runnable_candidates(cpu) {
@@ -1334,10 +1342,10 @@ pub(crate) fn is_woken(place: ThreadPlace) -> bool {
     if !place.is_user() {
         return false;
     }
-    let scheduler = SCHEDULER.lock();
-    scheduler
-        .inner(place.index())
-        .is_some_and(|inner| inner.generation == place.generation() && inner.is_woken)
+    SCHEDULER
+        .lock()
+        .slot_for_place(place)
+        .is_some_and(|slot| slot.woken.load(Ordering::Relaxed))
 }
 
 #[cfg(any(
@@ -1346,8 +1354,8 @@ pub(crate) fn is_woken(place: ThreadPlace) -> bool {
     feature = "test-waitset"
 ))]
 pub(crate) fn is_parked_on_set(slot: usize) -> bool {
-    SCHEDULER.lock().inner(slot).is_some_and(|entry| {
-        matches!(entry.state, ThreadState::Blocked(block @ Block::Set { .. }) if !entry.is_over(block))
+    SCHEDULER.lock().view(slot).is_some_and(|(inner, slot)| {
+        matches!(inner.state, ThreadState::Blocked(block @ Block::Set { .. }) if !inner.is_over(slot, block))
     })
 }
 
@@ -1390,6 +1398,7 @@ pub(crate) fn take_stopped() -> Option<StoppedThread> {
     );
     let slot = slot_ref(index)?;
     assert_links_unlinked(slot);
+    slot.woken.store(false, Ordering::Relaxed);
     let end = {
         let entry = scheduler.inner_mut(index)?;
         let ThreadState::Stopped(end) = entry.state else {
@@ -1554,16 +1563,20 @@ fn with_current<R>(f: impl FnOnce(&mut SlotInner) -> R) -> Option<R> {
     Some(f(SCHEDULER.lock().slot_inner_mut(slot)))
 }
 
-/// Clears only the sticky wake for a Pair registration.
+/// Clears the claimant's sticky wake while the caller holds the readiness
+/// owner across the final condition check and registration.
 pub(crate) fn clear_wake_only() {
-    with_current(|slot| slot.is_woken = false);
+    if let Some(slot) = cpu::this().current_slot() {
+        slot.woken.store(false, Ordering::Relaxed);
+    }
 }
 
 pub(crate) fn clear_wake() {
-    with_current(|slot| {
-        slot.is_woken = false;
-        slot.page_wait = PageWait::None;
-    });
+    if let Some(slot) = cpu::this().current_slot() {
+        let mut scheduler = SCHEDULER.lock();
+        slot.woken.store(false, Ordering::Relaxed);
+        scheduler.slot_inner_mut(slot).page_wait = PageWait::None;
+    }
 }
 
 pub(crate) fn expect_page(space: ObjectId, deadline: u64) {
@@ -1770,7 +1783,7 @@ pub(crate) fn request_report(place: ThreadPlace, target: ReportTarget) -> Option
         return None;
     }
 
-    entry.is_woken = true;
+    slot.woken.store(true, Ordering::Relaxed);
     let blocked = matches!(
         entry.state,
         ThreadState::Blocked(Block::Page | Block::PageUntil(_))

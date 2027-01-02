@@ -207,9 +207,10 @@ fn calls(left: (&mut Proxy, Handle), right: (&mut Proxy, Handle)) {
     for sequence in 0..64_u64 {
         let message = (sequence << 16).to_le_bytes();
         caller.write(DATA, &message);
-        if sequence < 2 {
+        let starts = crate::syscall::local_call_starts();
+        if sequence < 3 {
             SLOT.store(caller.slot(), Ordering::Relaxed);
-            let gate = if sequence == 0 { BEFORE_PARK } else { ARMED };
+            let gate = if sequence == 1 { ARMED } else { BEFORE_PARK };
             GATE.store(gate, Ordering::Release);
         }
         caller.post(
@@ -217,7 +218,7 @@ fn calls(left: (&mut Proxy, Handle), right: (&mut Proxy, Handle)) {
             [raw(caller_end), PATH_A, FOREVER, 0, 0],
         );
         match sequence {
-            0 => spin_until(|| GATE.load(Ordering::Acquire) == IN_PARK),
+            0 | 2 => spin_until(|| GATE.load(Ordering::Acquire) == IN_PARK),
             1 => spin_until(|| GATE.load(Ordering::Acquire) == SAVED),
             _ => park(caller, 1),
         }
@@ -228,10 +229,18 @@ fn calls(left: (&mut Proxy, Handle), right: (&mut Proxy, Handle)) {
         let [_, _, expected @ ..] = message;
         assert_eq!(body, expected);
         assert_eq!(send(server, server_end, &wire), Ok(0));
-        if sequence < 2 {
+        if sequence < 3 {
             assert!(!caller.is_done());
             GATE.store(CONTINUE, Ordering::Release);
             spin_until(|| GATE.load(Ordering::Acquire) == 0);
+        }
+        if sequence == 2 {
+            assert_eq!(crate::syscall::local_call_starts(), starts + 1);
+            spin_until(|| caller.is_done() || is_parked(caller.slot()));
+            assert!(
+                caller.is_done(),
+                "a warm reply before the park must be kept"
+            );
         }
         assert_eq!(complete(caller), Ok(0));
         let mut reply = [0; 8];

@@ -1571,6 +1571,11 @@ rules.
     the thread goes on without a switch if one is true. So an event between the check and
     the park is kept. The scheduler looks at them again in the last step of the switch, and
     whenever it chooses a thread.
+  - A native Pair registration clears only the claimed slot's atomic wake bit
+    in the hold that checks readiness and links the waiter. The owner orders
+    that clear against publication. Scheduler validates the full generation
+    before setting the bit and decides both park and promotion under its lock.
+    Slot retirement clears the bit before reuse. The bit carries no payload.
   - In tests with CPU placement, readiness for a placed thread nudges its assigned
     CPU only when that CPU is idle. The wake leaves the idle bit set because the
     work is for that CPU. The last step of a switch applies the same rule to a
