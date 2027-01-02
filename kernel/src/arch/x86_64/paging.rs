@@ -611,6 +611,19 @@ impl KernelPageTable {
         Ok(table)
     }
 
+    /// Prepares the parent tables and refuses a page that is mapped already.
+    pub(crate) fn prepare_unused_kernel_page(
+        &mut self,
+        virt: u64,
+        frames: &mut FrameAllocator,
+    ) -> Result<(), MapError> {
+        let table = self.prepare_kernel_data(virt, frames)?;
+        if !self.table(table).slot(virt, PAGE_SHIFT).load().is_unused() {
+            return Err(MapError::AlreadyMapped);
+        }
+        Ok(())
+    }
+
     /// Installs a run of leaves whose parent tables and frames were acquired
     /// in advance. The caller owns the entire virtual range exclusively.
     pub(crate) fn install_kernel_data(

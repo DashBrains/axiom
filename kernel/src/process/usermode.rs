@@ -385,7 +385,7 @@ fn reclaim_stacks(mode: ReclaimMode) -> usize {
     total
 }
 
-#[cfg(any(feature = "qemu-test", feature = "job-recount"))]
+/// Free stacks that stay mapped for the next thread.
 pub(crate) fn cached_stack_count() -> usize {
     CACHED_COUNT.load(Ordering::Acquire)
 }

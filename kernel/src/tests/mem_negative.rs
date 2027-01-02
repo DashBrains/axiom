@@ -877,6 +877,8 @@ fn object_slots_lost(c: &mut Checks, p: &mut Client) {
 
 /// Every frame but the reserve is in one object.
 fn frames_run_out(c: &mut Checks, p: &mut Client) {
+    // A creation that runs short takes back the spare stacks first.
+    process::usermode::drain_stack_cache();
     let before = counts();
     let most = frames_left() - frame::FRAME_RESERVE;
     c.check("one page more than the free frames is refused")

@@ -768,7 +768,7 @@ pub(crate) fn map_kernel_stack(base: u64, pages: u64) -> Result<u64, MemoryError
         for page in 1..=pages {
             memory
                 .page_table
-                .prepare_kernel_data(base + page * FRAME_SIZE, &mut memory.frames)?;
+                .prepare_unused_kernel_page(base + page * FRAME_SIZE, &mut memory.frames)?;
         }
         for slot in staged.iter_mut().take(count) {
             *slot = Some(memory.frames.allocate().ok_or(MemoryError::OutOfFrames)?);
