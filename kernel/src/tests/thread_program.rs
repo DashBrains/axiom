@@ -15,11 +15,15 @@ use alloc::format;
 use alloc::string::String;
 
 use crate::process::UserReturn;
+use crate::process::usermode::{TakenStacks, kernel_stacks_in_use};
+use crate::scheduler;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::job_program::{JobProgram, PANICKED, counts_without_spare};
 
 const PROGRAM: &str = "threadtest";
+/// The threads that the job `threads` starts beside the first one.
+const SIBLINGS: usize = 15;
 
 pub(super) fn run() {
     let baseline = counts();
@@ -76,14 +80,21 @@ fn without_join(c: &mut Checks) {
         ),
         ("a thread that leaves early has no value", "left"),
         ("no thread joins itself", "itself"),
-        (
-            "no start beyond the thread limit with live detached threads",
-            "threads",
-        ),
-        ("a thread can run on", "running"),
     ] {
         c.check(name).equals(program.ask(job), done());
     }
+
+    // Detached threads give their stacks back a moment after they stop.
+    while kernel_stacks_in_use() > 1 {
+        scheduler::kernel_yield();
+    }
+    let taken = TakenStacks::all_but(SIBLINGS);
+    c.check("no start beyond the thread limit with live detached threads")
+        .equals(program.ask("threads"), done());
+    drop(taken);
+
+    c.check("a thread can run on")
+        .equals(program.ask("running"), done());
     c.check("and ends with the program")
         .equals(program.end(), UserReturn::Exited(0));
 }

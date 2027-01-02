@@ -403,7 +403,8 @@ fn ranges() -> Outcome {
     expect("what is held", held()?, before)
 }
 
-/// Threads that fit beside the job's first thread.
+/// Threads that fit beside the job's first thread. The kernel test leaves only
+/// as many kernel stacks.
 const SIBLINGS: usize = 15;
 /// Threads whose handles the job closes. The program also needs the console, its
 /// job channel, and its address space, and two slots stay free. A start takes no
