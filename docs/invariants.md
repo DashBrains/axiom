@@ -2163,7 +2163,8 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   `wait_any` checks up to eight channels or network devices for receive, and
   validates all of them before it returns one. `object_wait` checks up to
   four conditions of one object (X9). The thread checks and registers in one hold
-  of `OBJECTS` (S6). It wakes on a relevant change or at its deadline, which
+  of `OBJECTS` or, for an eligible single native end, Process and Pair (S6).
+  It wakes on a relevant change or at its deadline, which
   `wait_any` counts in ticks and `object_wait` takes as a time. `wait_any` polls a
   network device at intervals of at most one tick. Neither call consumes a
   message or an exit, or reserves queue space. The deadline of `wait_any` also
@@ -2208,6 +2209,9 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     settled once it has given everything back: its handles, with the ends of new and
     old channels, the ends in queues that only it could read, and its memory (O7).
   - The scheduler keeps a wake that arrives between unlocking and parking.
+    A local wait clears only the sticky wake while its readiness owners are held.
+    It removes both links before it checks again. Retirement drains an end's
+    lists before its directory slot can be reused.
   - Checked by the `msg`, `msg-negative`, `shm`, `shm-negative`, `threads`, `stop`,
     `delegate-end`, `udev-reset`, `udev-negative`, and the tenth boot of `exceptions`.
 - **X10. Call IDs bind one reply to one outstanding request.** Each

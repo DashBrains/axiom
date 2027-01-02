@@ -135,7 +135,7 @@ fn run<T>(
     if state.ended {
         return Err(Fallback::Marked);
     }
-    let end = state
+    let (_, end) = state
         .handles
         .native_cached(access)?
         .ok_or(Fallback::Binding)?;

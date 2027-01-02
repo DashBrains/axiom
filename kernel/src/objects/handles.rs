@@ -361,7 +361,7 @@ impl ProcessHandles {
     pub(crate) fn native_cached(
         &self,
         (handle, access): (Handle, Access),
-    ) -> Result<Option<BoundEnd<'_>>, AxiomError> {
+    ) -> Result<Option<(ObjectId, BoundEnd<'_>)>, AxiomError> {
         let object = self.get(handle, access)?;
         let binding = Self::cached_binding(self.binding_slot(handle), handle, object);
         #[cfg(feature = "test-msg-call")]
@@ -369,7 +369,7 @@ impl ProcessHandles {
             CACHE_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         // SAFETY: the checked live slot retains the exact endpoint for this table borrow.
-        Ok(binding.map(|binding| unsafe { binding.borrow() }))
+        Ok(binding.map(|binding| (object, unsafe { binding.borrow() })))
     }
 
     fn binding_slot(&self, handle: Handle) -> &Cell<Option<CachedBinding>> {

@@ -351,6 +351,18 @@ fn remove_wait_list(
     with_wait_list(arena, target, |list| list.remove(place, link));
 }
 
+/// Withdraw saved channel links when the local round has lost its binding.
+pub(crate) fn withdraw_channels(links: [Option<(ObjectId, Interest)>; 2]) {
+    let place = scheduler::current_place();
+    with_objects(|arena, _| {
+        for (index, link) in links.into_iter().enumerate() {
+            if let Some((id, interest)) = link {
+                remove_wait_list(arena, (id, Event::Channel(interest)), (place, index));
+            }
+        }
+    });
+}
+
 /// The waiter list of `object` for `event`. `None` if the object is gone.
 fn with_wait_list<R>(
     arena: &mut ObjectArena,
