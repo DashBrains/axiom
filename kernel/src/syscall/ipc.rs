@@ -482,18 +482,18 @@ pub(super) fn wait_any(
         let ids = ids.get(..count).ok_or(AxiomError::InvalidArgument)?;
         let mut polls_device = false;
         for (index, &id) in ids.iter().enumerate() {
+            if ids
+                .get(..index)
+                .is_some_and(|previous| previous.contains(&id))
+            {
+                continue;
+            }
             let object = arena.get(id).map_err(arena_error)?;
             if let Some(mut pair) = object
                 .as_channel()
                 .ok()
                 .and_then(ipc::Endpoint::lock_native)
             {
-                if ids
-                    .get(..index)
-                    .is_some_and(|previous| previous.contains(&id))
-                {
-                    continue;
-                }
                 #[cfg(feature = "test-smp-ipc")]
                 let ticket = pair.ticket();
                 if pair.readable() {

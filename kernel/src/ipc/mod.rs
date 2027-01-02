@@ -777,6 +777,7 @@ impl Endpoint {
             let mut pair = end.control.lock();
             let side = pair.end_mut(end.side);
             side.closed = true;
+            debug_assert!(!side.watched, "a retired end is still watched (W2)");
             side.reader = false;
             side.writers = 0;
             let ids = side.calls.take();

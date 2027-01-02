@@ -485,6 +485,18 @@ fn channel_wait_races(checks: &mut Checks) {
     ));
 }
 
+fn is_watched(proxy: &Proxy, handle: Handle) -> bool {
+    let process = process::object_id(proxy.process()).expect("process id");
+    objects::with_objects(|arena, _| {
+        let (_, _, id) =
+            process::with_handles(arena, process, |_, handles| handles.resolve(handle))
+                .expect("a channel handle");
+        let end = ipc::endpoint(arena, id).expect("a live endpoint");
+        let pair = end.lock_native().expect("a native pair");
+        pair.here().watched
+    })
+}
+
 fn watcher_races(checks: &mut Checks) {
     let ((mut sender, _), sender_place) = Proxy::on_cpu(cpu(1), &[]);
     let ((mut peer, _), peer_place) = Proxy::on_cpu(cpu(2), &[]);
@@ -510,6 +522,7 @@ fn watcher_races(checks: &mut Checks) {
             peer.call(syscall::WAIT_SET_WAIT, [set, PATH_B, 1, 0, 0]),
             Ok(1),
         );
+    assert!(is_watched(&peer, input), "an entry without its flag");
 
     let (unwatched, _) = pair(&mut peer, 8, 0);
     peer.write(
@@ -527,6 +540,10 @@ fn watcher_races(checks: &mut Checks) {
             peer.call(syscall::WAIT_SET_ADD, [set, PATH_A, 0, 0, 0]),
             Err(AxiomError::OutOfMemory),
         );
+    assert!(
+        !is_watched(&peer, unwatched),
+        "a flag without an entry after a refused add"
+    );
 
     race_commit(
         (&mut sender, &mut peer),
@@ -536,6 +553,7 @@ fn watcher_races(checks: &mut Checks) {
     checks
         .check("closing the set removes its watcher while a send competes")
         .equals(complete(&mut peer), Ok(0));
+    spin_until(|| !is_watched(&peer, input));
     drop((peer, sender, sender_place, peer_place));
 }
 
