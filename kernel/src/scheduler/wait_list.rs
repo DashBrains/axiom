@@ -13,12 +13,15 @@ use object_arena::ObjectId;
 
 const LINK_SHIFT: u32 = 3;
 const LINK_MASK: usize = (1 << LINK_SHIFT) - 1;
+const KERNEL_CURSOR_LINK: u16 = u16::MAX - 2;
 const KERNEL_LINK: u16 = u16::MAX - 1;
 const NONE_LINK: u16 = u16::MAX;
 const _: () = assert!(MAX_WAIT <= (1 << LINK_SHIFT));
-const _: () = assert!((1024usize << LINK_SHIFT) < KERNEL_LINK as usize);
+const _: () = assert!((1024usize << LINK_SHIFT) < KERNEL_CURSOR_LINK as usize);
 
 /// Prepaid intrusive link owned by one registration slot of a [`super::ThreadSlot`].
+/// A linked node with `place == ThreadPlace::NONE` is a multi-part walk marker
+/// whose `thread` field names the list's owning object.
 #[derive(Clone, Copy)]
 pub(crate) struct WaitLink {
     prev: u16,
@@ -65,15 +68,23 @@ impl WaitList {
         self.len
     }
 
+    pub(crate) fn cursor_id(place: ThreadPlace) -> u16 {
+        if place == ThreadPlace::KERNEL {
+            return KERNEL_CURSOR_LINK;
+        }
+        debug_assert!(place.is_user());
+        encode(place.index(), 0)
+    }
+
     /// Appends `place`'s `link` node to the tail under the owner's lock.
     pub(crate) fn push_back(&mut self, (place, link, thread): (ThreadPlace, usize, ObjectId)) {
         debug_assert!(place.is_user() && link < MAX_WAIT);
         let id = encode(place.index(), link);
         let cell = super::wait_link_cell(place.index(), link);
-        self.append_node::<false>((id, cell), (place, thread));
+        self.append_node((id, cell), (place, thread));
     }
 
-    fn append_node<const ALLOW_KERNEL: bool>(
+    fn append_node(
         &mut self,
         (id, cell): (u16, &'static UnsafeCell<WaitLink>),
         (place, thread): (ThreadPlace, ObjectId),
@@ -94,7 +105,7 @@ impl WaitList {
             self.head = id;
         } else {
             // SAFETY: `self.tail` belongs to this `WaitList` under the same lock.
-            unsafe { (*link_cell::<ALLOW_KERNEL>(self.tail).get()).next = id };
+            unsafe { (*link_cell(self.tail).get()).next = id };
         }
         self.tail = id;
         self.len += 1;
@@ -113,7 +124,7 @@ impl WaitList {
             );
             return;
         }
-        self.append_node::<true>((id, cell), (place, tag));
+        self.append_node((id, cell), (place, tag));
     }
 
     pub(crate) const fn head_link(&self) -> Option<u16> {
@@ -126,46 +137,101 @@ impl WaitList {
 
     pub(crate) fn entry(&self, id: u16) -> (ThreadPlace, ObjectId, Option<u16>) {
         // SAFETY: caller holds this list's owning lock and `id` came from walking it.
-        let node = unsafe { *link_cell::<false>(id).get() };
+        let node = unsafe { *link_cell(id).get() };
         debug_assert!(node.linked, "unlinked node in WaitList");
         let next = (node.next != NONE_LINK).then_some(node.next);
         (node.place, node.thread, next)
+    }
+
+    /// Inserts a multi-part walk marker before `before` without changing `len`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn insert_cursor_before(
+        &mut self,
+        (cursor_id, before): (u16, u16),
+        owner: ObjectId,
+    ) {
+        // SAFETY: caller holds this list's owning lock and `before` is linked in it.
+        let prev = unsafe {
+            let target = &mut *link_cell(before).get();
+            debug_assert!(target.linked);
+            core::mem::replace(&mut target.prev, cursor_id)
+        };
+        // SAFETY: caller holds this list's owning lock and owns `cursor_id`.
+        unsafe {
+            let node = &mut *link_cell(cursor_id).get();
+            assert!(!node.linked, "walk marker link is already in a WaitList");
+            *node = WaitLink {
+                prev,
+                next: before,
+                linked: true,
+                place: ThreadPlace::NONE,
+                thread: owner,
+            };
+        }
+        if prev == NONE_LINK {
+            debug_assert_eq!(self.head, before);
+            self.head = cursor_id;
+        } else {
+            // SAFETY: `prev` belongs to this `WaitList` under the same lock.
+            unsafe { (*link_cell(prev).get()).next = cursor_id };
+        }
+    }
+
+    /// Unlinks `cursor_id` if still linked as a marker for `owner`, returning its successor.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn take_cursor(&mut self, cursor_id: u16, owner: ObjectId) -> Option<u16> {
+        // SAFETY: caller holds this list's owning lock and owns `cursor_id`.
+        let node = unsafe { *link_cell(cursor_id).get() };
+        if !node.linked {
+            return None;
+        }
+        assert!(
+            node.place == ThreadPlace::NONE && node.thread == owner,
+            "walk marker belongs to another wait or list"
+        );
+        let next = (node.next != NONE_LINK).then_some(node.next);
+        let _ = self.unlink_id(cursor_id);
+        next
     }
 
     pub(crate) fn for_each(&self, mut visit: impl FnMut(ThreadPlace, ObjectId)) {
         let mut cursor = self.head_link();
         while let Some(id) = cursor {
             let (place, thread, next) = self.entry(id);
-            visit(place, thread);
+            if place != ThreadPlace::NONE {
+                visit(place, thread);
+            }
             cursor = next;
         }
     }
 
     /// Unlinks `id`, which must currently be linked in this list under its owning lock.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) fn unlink_id(&mut self, id: u16) -> ThreadPlace {
-        self.unlink_node::<false>(id)
-    }
-
-    fn unlink_node<const ALLOW_KERNEL: bool>(&mut self, id: u16) -> ThreadPlace {
-        let cell = link_cell::<ALLOW_KERNEL>(id);
+        let cell = link_cell(id);
         // SAFETY: caller holds this list's owning lock and `id` is linked in this list.
         let node = unsafe { *cell.get() };
-        debug_assert!(node.linked && self.len > 0);
+        debug_assert!(node.linked);
         if node.prev == NONE_LINK {
             debug_assert_eq!(self.head, id, "wait link belongs to another WaitList");
             self.head = node.next;
         } else {
             // SAFETY: `node.prev` belongs to this `WaitList` under the same lock.
-            unsafe { (*link_cell::<ALLOW_KERNEL>(node.prev).get()).next = node.next };
+            unsafe { (*link_cell(node.prev).get()).next = node.next };
         }
         if node.next == NONE_LINK {
             debug_assert_eq!(self.tail, id, "wait link belongs to another WaitList");
             self.tail = node.prev;
         } else {
             // SAFETY: `node.next` belongs to this `WaitList` under the same lock.
-            unsafe { (*link_cell::<ALLOW_KERNEL>(node.next).get()).prev = node.prev };
+            unsafe { (*link_cell(node.next).get()).prev = node.prev };
         }
-        self.len -= 1;
+        if node.place != ThreadPlace::NONE {
+            debug_assert!(self.len > 0);
+            self.len -= 1;
+        }
         // SAFETY: `cell` is unlinked under the list's owning lock.
         unsafe { *cell.get() = WaitLink::EMPTY };
         node.place
@@ -196,41 +262,43 @@ impl WaitList {
             return;
         }
         debug_assert_eq!(node.place, place);
-        let _ = self.unlink_node::<true>(id);
+        let _ = self.unlink_id(id);
     }
 
     /// Pops and unlinks the front waiter, returning its `(place, tag)`.
     pub(crate) fn pop_front(&mut self) -> Option<(ThreadPlace, ObjectId)> {
-        let id = self.head_link()?;
-        // SAFETY: caller holds this list's owning lock and `id` is the head of this list.
-        let node = unsafe { *link_cell::<true>(id).get() };
-        let _ = self.unlink_node::<true>(id);
-        Some((node.place, node.thread))
+        while let Some(id) = self.head_link() {
+            let (place, thread, _) = self.entry(id);
+            let _ = self.unlink_id(id);
+            if place != ThreadPlace::NONE {
+                return Some((place, thread));
+            }
+        }
+        None
     }
 
-    /// Pops and unlinks up to `out.len()` waiters from the head.
+    /// Pops and unlinks up to `out.len()` waiters from the head, dropping any markers.
     pub(crate) fn pop_batch(&mut self, out: &mut [ThreadPlace]) -> usize {
         let mut count = 0;
         for dst in out.iter_mut() {
-            let Some(id) = self.head_link() else {
+            let Some((place, _)) = self.pop_front() else {
                 break;
             };
-            *dst = self.unlink_id(id);
+            *dst = place;
             count += 1;
         }
         count
     }
 
-    /// Drains all waiters in fixed-size batches under the list's owning lock.
+    /// Drains all waiters and markers in fixed-size batches under the list's owning lock.
     #[inline(never)]
     pub(crate) fn drain_batches(&mut self, mut deliver: impl FnMut(&[ThreadPlace])) {
         let mut batch = [ThreadPlace::NONE; 16];
-        loop {
+        while self.head != NONE_LINK {
             let count = self.pop_batch(&mut batch);
-            let Some(slice) = batch.get(..count).filter(|slice| !slice.is_empty()) else {
-                break;
-            };
-            deliver(slice);
+            if let Some(slice) = batch.get(..count).filter(|slice| !slice.is_empty()) {
+                deliver(slice);
+            }
         }
     }
 
@@ -243,7 +311,10 @@ impl WaitList {
 
 impl Drop for WaitList {
     fn drop(&mut self) {
-        assert!(self.is_empty(), "WaitList dropped with linked waiters");
+        assert!(
+            self.head == NONE_LINK && self.tail == NONE_LINK && self.len == 0,
+            "WaitList dropped with linked waiters"
+        );
     }
 }
 
@@ -264,10 +335,20 @@ fn single_node(place: ThreadPlace) -> (u16, &'static UnsafeCell<WaitLink>) {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn special_link_cell(id: u16) -> &'static UnsafeCell<WaitLink> {
+    if id == KERNEL_LINK {
+        super::kernel_wait_link_cell()
+    } else {
+        super::kernel_walk_cursor_cell()
+    }
+}
+
 #[inline(always)]
-fn link_cell<const ALLOW_KERNEL: bool>(id: u16) -> &'static UnsafeCell<WaitLink> {
-    if ALLOW_KERNEL && id == KERNEL_LINK {
-        return super::kernel_wait_link_cell();
+fn link_cell(id: u16) -> &'static UnsafeCell<WaitLink> {
+    if id >= KERNEL_CURSOR_LINK {
+        return special_link_cell(id);
     }
     let raw = usize::from(id);
     super::wait_link_cell(raw >> LINK_SHIFT, raw & LINK_MASK)

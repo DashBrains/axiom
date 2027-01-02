@@ -1634,7 +1634,11 @@ rules.
   its owner's lock before reusing it or stopping, destroyed objects drain their
   lists under their own locks before freeing storage, and wakes drain in fixed
   16-place batches and compare exact `ThreadPlace` generations. Word wakes and
-  mapping ends walk the FIFO `WaitList` once with no slot array on the stack.
+  mapping ends walk the FIFO `WaitList` in bounded parts (at most 64 nodes per
+  hold) with no slot array on the stack, parking a prepaid marker node
+  (`wait_links[0]` for user threads, `KernelSlot::walk_cursor` for the kernel
+  thread) between holds; foreign walks, drains, counts, and `is_empty` skip
+  markers, while `Drop` requires no markers to remain.
   Live threads of a process are derived as generational `ThreadPlace` values
   from `ProcessLocal::threads` (at most 16 members), and kernel stack
   allocation uses its own 32-bit `StackMask` in `process/usermode.rs`.
@@ -1644,7 +1648,7 @@ rules.
   settlement does not return the place. The `delegate-negative` case checks
   both creation paths against the limit.
 - **W1. A wait for a word compares and registers in one hold of `OBJECTS`, and a wake
-  chooses in one hold.** (`objects::word`, `syscall::atomic`)
+  chooses from the waiters present at its first hold in bounded parts.** (`objects::word`, `syscall::atomic`)
   - The hold that finds the expected value in the word registers the thread. So a
     program that stores and then calls `atomic_wake` finds the thread, or the thread
     finds the store. A wake that finds nobody leaves nothing behind.
@@ -1660,10 +1664,16 @@ rules.
   - The hold that ends a wait takes the thread out of the sets and notes the reason in the
     record. The next round returns that reason before it looks at anything else. So a
     thread takes one wake at most, and the number that `atomic_wake` returns is exact.
-  - A wake never chooses a thread with a mark. A chosen thread that finds a mark
-    passes the wake on to the next one in the same hold.
-  - The hold that finishes an unmap, or a protect that takes `READ` away, ends the waits
-    in the range. So no wake for a later use of the address reaches an old wait.
+  - Each registration takes a monotonic order under `OBJECTS`. A wake or mapping
+    end fixes that order on hold 1 and walks at most 64 nodes per hold, parking
+    a marker before the next node between holds. Foreign walks, counts, and
+    `is_empty` skip markers; drains unlink markers with waiters so resumed walks
+    stop without touching freed memory; a marked waker removes its marker and
+    returns `Ended`.
+  - A wake never chooses a marked thread; a chosen thread that finds a mark
+    passes the wake on in bounded parts after withdrawing its registration.
+  - An unmap, withdrawal, or protect that removes `READ` ends waits in the range
+    in bounded parts while the range stays `Changing`, finishing in the last hold.
   - The deadline ends the wait too, if no wake has chosen the thread before. No other event
     wakes these threads: not a page that arrives, a change of another
     range, or a handle that goes (S6).

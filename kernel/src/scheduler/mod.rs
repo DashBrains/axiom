@@ -314,10 +314,12 @@ struct KernelSlot {
     #[cfg(feature = "qemu-test")]
     switch_ins: AtomicU64,
     wait_link: UnsafeCell<WaitLink>,
+    walk_cursor: UnsafeCell<WaitLink>,
 }
 
-// SAFETY: `wait_link` is accessed exclusively under the owning lock of the
-// `WaitList` it is linked into (`OBJECTS` for disk turns, list lock for cursors).
+// SAFETY: `wait_link` is accessed exclusively under `OBJECTS` for disk turns;
+// `walk_cursor` is accessed exclusively under the owning lock of the `WaitList`
+// the kernel thread is walking.
 unsafe impl Sync for KernelSlot {}
 
 static KERNEL_SLOT: KernelSlot = KernelSlot {
@@ -326,6 +328,7 @@ static KERNEL_SLOT: KernelSlot = KernelSlot {
     #[cfg(feature = "qemu-test")]
     switch_ins: AtomicU64::new(0),
     wait_link: UnsafeCell::new(WaitLink::EMPTY),
+    walk_cursor: UnsafeCell::new(WaitLink::EMPTY),
 };
 
 static SLABS: [AtomicPtr<ThreadSlab>; MAX_SLABS] =
@@ -787,6 +790,12 @@ pub(super) fn wait_link_cell(slot: usize, link: usize) -> &'static UnsafeCell<Wa
 #[inline(never)]
 pub(super) fn kernel_wait_link_cell() -> &'static UnsafeCell<WaitLink> {
     &KERNEL_SLOT.wait_link
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn kernel_walk_cursor_cell() -> &'static UnsafeCell<WaitLink> {
+    &KERNEL_SLOT.walk_cursor
 }
 
 fn assert_links_unlinked(slot: &ThreadSlot) {
