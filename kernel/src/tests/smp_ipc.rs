@@ -31,7 +31,9 @@ mod local;
 mod multi;
 
 pub(crate) use local::{before_competing_lock, before_local_admission};
-pub(crate) use multi::{pair_commit, peer_before_objects};
+pub(crate) use multi::{
+    after_queue_handoff, before_queue_handoff, pair_commit, peer_before_objects,
+};
 
 static MULTI: AtomicBool = AtomicBool::new(false);
 static FORBID_LOCKS: AtomicBool = AtomicBool::new(false);

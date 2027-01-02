@@ -11,7 +11,7 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use abi::channel::{CallRequest, FOREVER, MESSAGE_HANDLES, QUEUE_MESSAGES};
 use abi::fs::CREATE;
@@ -47,6 +47,8 @@ pub(crate) enum Point {
     Hold,
     /// The references of a queue or of a reply are detached, and none is released.
     Release,
+    /// The boot thread is about to take a ready reaper job.
+    Reap,
     /// A reply is committed and the caller has not seen it.
     Reply,
     /// The bytes of a console `write` go out next. It is where they are printed, so the
@@ -71,6 +73,7 @@ struct Plan {
 static PLAN: Lock<Option<Plan>> = Lock::new(LockName::Test, None);
 
 /// The most references that waited in one release.
+static HANDOFF_COUNT: AtomicUsize = AtomicUsize::new(0);
 static MOST_WAITING: AtomicUsize = AtomicUsize::new(0);
 
 /// Called at each point.
@@ -96,6 +99,28 @@ pub(crate) fn at(point: Point) {
 /// Called with the number of references that wait in a release.
 pub(crate) fn release_waits(count: usize) {
     MOST_WAITING.fetch_max(count, Ordering::Relaxed);
+}
+
+static FIRST_AFTER_CHILD: AtomicU32 = AtomicU32::new(0);
+static RELEASED_CHILD: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn release_reference(id: ObjectId) {
+    let target = FIRST_AFTER_CHILD.load(Ordering::Relaxed);
+    if target != 0 {
+        if target == id.to_raw() {
+            assert_eq!(
+                RELEASED_CHILD.load(Ordering::Relaxed),
+                QUEUE_MESSAGES * MESSAGE_HANDLES
+            );
+            FIRST_AFTER_CHILD.store(0, Ordering::Relaxed);
+        } else {
+            RELEASED_CHILD.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) fn handed_off(count: usize) {
+    HANDOFF_COUNT.store(count, Ordering::Relaxed);
 }
 
 /// Does `action` when the thread in `slot` is at `point`, after `skipped` times there.
@@ -408,6 +433,20 @@ fn queued_endpoints(c: &mut Checks) {
     let root = *grants.first().expect("one handle");
     let fillers = [(); MESSAGE_HANDLES].map(|()| p.duplicate(root, READ | COPY).expect("a copy"));
 
+    let (_, child) = full_pair(&mut p, &fillers);
+    let (out, reader) = pair(&mut p, 16, 8);
+    fill(&mut p, out, (QUEUE_MESSAGES - 1, &fillers));
+    let mut transfers = fillers.map(|handle| copying(handle, READ));
+    *transfers.last_mut().expect("room for a child") = moving(child, ALL);
+    send(&mut p, out, b"", &transfers).expect("fill the parent");
+    MOST_WAITING.store(0, Ordering::Relaxed);
+    p.close(reader).expect("the unmarked driver returns");
+    c.check("an unmarked driver drains the largest pending chain")
+        .equals(
+            MOST_WAITING.load(Ordering::Relaxed),
+            crate::ipc::RELEASE_CHAIN_REFERENCES,
+        );
+
     unread_messages(c, (&mut p, &fillers));
     destroyed_queue(c, (&mut p, &fillers));
     returned_reply(c, (&mut p, &fillers));
@@ -433,6 +472,7 @@ fn unread_messages(c: &mut Checks, (p, fillers): (&mut Proxy, &Fillers)) {
     send(p, far, b"", &transfers).expect("the last message");
 
     MOST_WAITING.store(0, Ordering::Relaxed);
+    HANDOFF_COUNT.store(0, Ordering::Relaxed);
     stop_before_release(closer.slot);
     closer.post(syscall::CLOSE, [raw(near), 0, 0, 0, 0]);
     until_stopped();
@@ -440,11 +480,39 @@ fn unread_messages(c: &mut Checks, (p, fillers): (&mut Proxy, &Fillers)) {
         send(p, into, b"", &[moving(full, ALL)]),
         send(p, into_kept, b"", &[moving(spare, ALL)]),
     ];
+    let (owner, thread, kernel) = (p.process(), closer.thread, scheduler::current_slot());
+    let pid = id_of(p);
+    let (id, next) = with_objects(|arena, _| {
+        process::with_handles(arena, pid, |arena, handles| -> Result<_, AxiomError> {
+            let (_, _, driver) = handles.resolve(thread)?;
+            let (_, _, peer) = handles.resolve(into)?;
+            Ok((
+                driver,
+                crate::ipc::endpoint(arena, peer).expect("writer").peer(),
+            ))
+        })
+        .expect("driver and target ids")
+    });
+    plan((Point::Release, closer.slot, 0), move || {
+        process::exit_thread(0);
+        plan((Point::Reap, kernel, 0), move || {
+            assert_eq!(
+                HANDOFF_COUNT.load(Ordering::Relaxed),
+                crate::ipc::RELEASE_CHAIN_REFERENCES
+            );
+            let _ = objects::jobs::assert_recount(objects::jobs::PrivateBacking::default());
+            RELEASED_CHILD.store(0, Ordering::Relaxed);
+            FIRST_AFTER_CHILD.store(next.to_raw(), Ordering::Relaxed);
+            process::close_in(owner, thread).expect("close the handed-off driver's last handle");
+            assert!(process::is_live(id));
+        });
+    });
     go_on();
-    let closed = closer.finish();
+    assert!(settles(|| is_gone(closer.slot) && !process::is_live(id)));
+    assert_eq!(FIRST_AFTER_CHILD.load(Ordering::Relaxed), 0);
     c.check("an endpoint in an unread message takes no endpoint until its reference is released")
-        .equals((meanwhile, closed), ([BLOCKED; 2], Ok(0)));
-    c.check("the release of a full queue stays at its bound")
+        .equals(meanwhile, [BLOCKED; 2]);
+    c.check("the stopped driver hands off the largest pending chain")
         .equals(
             MOST_WAITING.load(Ordering::Relaxed),
             crate::ipc::RELEASE_CHAIN_REFERENCES,

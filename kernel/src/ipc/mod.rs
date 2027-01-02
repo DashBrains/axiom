@@ -49,7 +49,7 @@ pub(crate) mod recount;
 use pair::{Control, Pair, Shared, Side};
 
 use queue::Record as QueueRecord;
-pub(crate) use queue::{DetachedQueue, NativeQueue};
+pub(crate) use queue::{DetachedQueue, NativeQueue, QueuePayloads};
 
 /// A handle carried in a message: the object, and the kind and rights the
 /// receiver's handle will have.
@@ -546,20 +546,6 @@ impl Endpoint {
         }
     }
 
-    /// Whether destroying the queue can release a handle.
-    pub(crate) fn has_queued_handles(&self) -> bool {
-        match &self.messages {
-            Messages::Legacy(record) => !record.queue.is_empty(),
-            Messages::Native(end) => end
-                .control
-                .lock()
-                .end(end.side)
-                .queue
-                .iter()
-                .any(|message| !message.handles().is_empty()),
-        }
-    }
-
     #[cfg(any(
         feature = "test-ipc",
         feature = "test-netd",
@@ -990,7 +976,7 @@ pub(crate) fn remove_rights(
     pair.check_commit(ticket);
     drop(pair);
     signal_loss(arena, peer, lost);
-    queue
+    DetachedQueue::publish(arena, queue)
 }
 
 pub(crate) fn withdraw_at_end(arena: &ObjectArena, id: ObjectId, counts: (u32, u32)) {
@@ -1118,7 +1104,9 @@ fn take_unread(
     };
     let mut pair = end.control.lock();
     let side = pair.end_mut(end.side);
-    detach_unread(side, (id, endpoint.peer), completion)
+    let queue = detach_unread(side, (id, endpoint.peer), completion);
+    drop(pair);
+    DetachedQueue::publish(arena, queue)
 }
 
 fn detach_unread(
@@ -1200,10 +1188,11 @@ fn open_with_rights(
 
 /// Wakes waiters on the removed endpoint and its peer, then returns its queue.
 pub(crate) fn finalize(
+    arena: &mut ObjectArena,
     mut endpoint: Endpoint,
     completion: Option<ObjectId>,
 ) -> Option<DetachedQueue> {
-    objects::with_objects(|arena, _| {
+    let queue = {
         if let Messages::Native(end) = &endpoint.messages {
             end.control.lock().end_mut(end.side).wake_all();
         } else {
@@ -1227,7 +1216,8 @@ pub(crate) fn finalize(
                 None
             }
         }
-    })
+    };
+    DetachedQueue::publish(arena, queue)
 }
 
 /// The kernel keeps a write-only connect handle. The other end has

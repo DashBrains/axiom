@@ -185,7 +185,9 @@ stopped, one in each step. Then every channel end loses the rights of the proces
 tells those who watch one end, or closes one other handle. The reaper frees the
 address space's page tables and mappings last. A handle or an unfinished change
 can keep the empty object alive. Then the process is settled and `wait` returns.
-Ended processes get one step each in turn. A settled process keeps its label, name,
+Ended processes get one step each in turn. The reaper also finishes queues
+left by marked threads before their process starts teardown. A settled
+process keeps its label, name,
 and exit record. `process_exit_info` reads that record. The last process handle ends
 the process by default. A running process whose creator set the flag can continue
 without a process handle. [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
@@ -318,10 +320,10 @@ and resolves the path beneath that base, then calls the backend through
 pins its node and holds the offset and append mode shared by duplicated
 handles. Reads and writes on that object need no fresh pathname lookup.
 They take its turn before the namespace and disk turn. Both turn queues
-hand ownership directly to the earliest waiter. The kernel thread joins
-the disk queue for shell and reaper work. While it waits, user threads,
-device resets, and parts of process teardown that do not need the disk can
-advance. A read releases its turns before a pager wait.
+hand ownership directly to the earliest waiter. The shell and reaper have
+distinct positions in the disk queue. The reaper closes one file or directory
+per grant. Its other jobs can advance while it waits for that grant. A read
+releases its turns before a pager wait.
 
 The kernel mounts the data disk's FAT32 volume at `/disk` under its RAM root. At most 128
 files and directories are open there at once, for all programs together.

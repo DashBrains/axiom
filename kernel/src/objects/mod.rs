@@ -26,7 +26,7 @@ use ::wait_set::Watchers;
 use crate::arch::user::UserEntry;
 use crate::console;
 use crate::filesystem;
-use crate::ipc::{self, DetachedQueue, Endpoint};
+use crate::ipc::{self, DetachedQueue, Endpoint, QueuePayloads};
 use crate::memory::Pages;
 use crate::process::{self, UserReturn};
 use crate::scheduler::{self, ThreadEnd, ThreadPlace, WaitList};
@@ -78,6 +78,8 @@ pub(crate) struct ObjectArena {
     #[cfg(feature = "test-limits")]
     pub(crate) slab_stages: usize,
     job: Root,
+    #[cfg(feature = "job-recount")]
+    pub(crate) queue_recount: ipc::recount::Queues,
     tickets: ::fault_port::Tickets,
     /// Stages one ticketed copy so physical aliases can overlap in any order.
     pub(crate) ticket_copy: [u8; abi::fault::MAX_MEMORY_COPY as usize],
@@ -929,6 +931,7 @@ pub(crate) struct Thread {
     /// Its wait for a word, from the registration until the thread has seen how
     /// the wait ended. A stopped thread has none.
     pub word: Option<WordWait>,
+    pub releases: reaper::WorkItem,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -958,6 +961,8 @@ static OBJECTS: Lock<Objects> = Lock::new(
             scheduler_vacant: None,
             stack_cache: None,
             root_backing: None,
+            #[cfg(feature = "job-recount")]
+            queue_recount: ipc::recount::Queues::EMPTY,
             live_by_kind: [0; ObjectKind::ALL.len()],
             #[cfg(feature = "qemu-test")]
             refuse_growth: false,
@@ -1321,7 +1326,11 @@ pub(crate) fn take_handle(
     if matches!(action, TakeHandle::Close) {
         ipc::signal_loss(arena, peer, lost);
     }
-    Ok((HandleRef::bare(id), queue, lost))
+    Ok((
+        HandleRef::bare(id),
+        DetachedQueue::publish(arena, queue),
+        lost,
+    ))
 }
 
 pub(crate) fn release_taken(
@@ -1418,24 +1427,16 @@ impl Released {
     /// Returns what lost its last handle here and is not gone yet, if there is
     /// such an object.
     pub(crate) fn finish(self) -> Option<Ending> {
-        let ending = self.ending;
-        self.destroy(None);
-        ending
-    }
-
-    /// The same for a step in the teardown of the process `ending`. A process whose
-    /// last handle was in the messages is linked to it.
-    fn finish_for(self, ending: ObjectId) {
-        self.destroy(Some(ending));
-    }
-
-    fn destroy(self, ending: Option<ObjectId>) {
         if let Some(space) = self.space {
             space.destroy();
         }
-        if self.object.is_some() || self.queue.is_some() {
-            release_all((self.object, self.queue), ending);
+        if let Some(object) = self.object {
+            finalize(object);
         }
+        if let Some(queue) = self.queue {
+            release_queue(queue);
+        }
+        self.ending
     }
 }
 
@@ -1513,10 +1514,14 @@ fn release_reference(
         ),
         completion,
     );
-    release_object(arena, id, queue)
+    release_object(arena, id, (queue, completion))
 }
 
-fn release_object(arena: &mut ObjectArena, id: ObjectId, queue: Option<DetachedQueue>) -> Released {
+fn release_object(
+    arena: &mut ObjectArena,
+    id: ObjectId,
+    (mut queue, completion): (Option<DetachedQueue>, Option<ObjectId>),
+) -> Released {
     let mut object = arena.release(id).unwrap_or_else(|error| {
         console::log(format_args!(
             "objects: release of {id:?} failed: {error:?}\n"
@@ -1528,6 +1533,15 @@ fn release_object(arena: &mut ObjectArena, id: ObjectId, queue: Option<DetachedQ
         if let Some(watchers) = object.watchers() {
             assert_unwatched(watchers);
         }
+    }
+    if let Some(Object::Channel(endpoint)) = object {
+        let last = ipc::finalize(arena, endpoint, completion);
+        assert!(
+            last.is_none() || queue.is_none(),
+            "one endpoint owns one release queue"
+        );
+        queue = last.or(queue);
+        object = None;
     }
     Released {
         object,
@@ -1583,10 +1597,42 @@ fn assert_unwatched(watchers: &Watchers) {
     );
 }
 
-/// Drops a queue detached from a surviving endpoint. Its references still own their
-/// rights, and the endpoints among them count as queued, until released here.
-pub(crate) fn release_queue(queue: DetachedQueue) {
-    release_all((None, Some(queue)), None);
+/// Drops a queue detached from a surviving endpoint.
+#[inline(never)]
+pub(crate) fn release_queue(mut queue: DetachedQueue) {
+    #[cfg(feature = "test-jobs-root")]
+    crate::tests::jobs_root::before_queue_release(&queue);
+    let mut payloads = QueuePayloads::EMPTY;
+    with_objects(|arena, _| prepare_release(arena, &mut queue, (None, &mut payloads)));
+    drop(payloads);
+
+    #[cfg(feature = "test-smp-ipc")]
+    crate::tests::smp_ipc::before_queue_handoff();
+
+    loop {
+        #[cfg(feature = "test-smp-holds")]
+        crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Release);
+        #[cfg(feature = "test-jobs-root")]
+        crate::tests::jobs_root::before_queue_release(&queue);
+        if scheduler::is_marked()
+            && let Some(caller) = scheduler::running_caller()
+        {
+            with_objects(|arena, _| reaper::handover(arena, caller, queue));
+            #[cfg(feature = "test-smp-ipc")]
+            crate::tests::smp_ipc::after_queue_handoff();
+            return;
+        }
+
+        let mut payloads = QueuePayloads::EMPTY;
+        let (released, next) =
+            with_objects(|arena, _| release_queue_step(arena, queue, &mut payloads));
+        drop(payloads);
+        if let Some(object) = released.object {
+            finalize(object);
+        }
+        let Some(next) = next else { return };
+        queue = next;
+    }
 }
 
 /// Drops references that no handle held, such as the one a call took. None is
@@ -1598,83 +1644,43 @@ pub(crate) fn release(ids: &[ObjectId]) {
 }
 
 /// Drops a reference that a handle or a message held, outside a table.
-/// Returns what lost its last handle.
 pub(crate) fn release_handle(reference: HandleRef) -> Option<Ending> {
     with_objects(|arena, _| release_in(arena, reference, None)).finish()
 }
 
-/// Destroys an object and the contents of its queues in depth-first order.
-/// One reference is released in each hold. The queue records retain the rest.
-#[inline(never)]
-fn release_all((object, queue): (Option<Object>, Option<DetachedQueue>), ending: Option<ObjectId>) {
-    let mut pending = Releases::new(ending);
-    pending.add(object, queue);
-
+fn prepare_release(
+    arena: &mut ObjectArena,
+    queue: &mut DetachedQueue,
+    (next, payloads): (Option<DetachedQueue>, &mut QueuePayloads),
+) {
     #[cfg(feature = "test-smp-holds")]
-    crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Release);
-
-    while let Some((reference, completion)) = pending.pop() {
-        let Released { object, queue, .. } = with_objects(|arena, _| match completion {
-            Some(process) => release_for(arena, reference, process),
-            None => release_in(arena, reference, None),
-        });
-        pending.add(object, queue);
-    }
+    crate::tests::smp_holds::release_waits(
+        queue.chain_references() + next.as_ref().map_or(0, DetachedQueue::chain_references),
+    );
+    queue.link(arena, (next, payloads));
 }
 
-struct Releases {
-    current: Option<DetachedQueue>,
-    completion: Option<ObjectId>,
+fn release_queue_step(
+    arena: &mut ObjectArena,
+    mut queue: DetachedQueue,
+    payloads: &mut QueuePayloads,
+) -> (Released, Option<DetachedQueue>) {
+    let Some((reference, completion)) = queue.pop() else {
+        return (Released::NOTHING, queue.free(arena));
+    };
     #[cfg(feature = "test-smp-holds")]
-    waiting: usize,
-}
-
-impl Releases {
-    const fn new(completion: Option<ObjectId>) -> Self {
-        Self {
-            current: None,
-            completion,
-            #[cfg(feature = "test-smp-holds")]
-            waiting: 0,
-        }
-    }
-
-    fn add(&mut self, object: Option<Object>, queue: Option<DetachedQueue>) {
-        let final_queue = object.and_then(|object| finalize(object, self.completion));
-        assert!(
-            final_queue.is_none() || queue.is_none(),
-            "one endpoint cannot own two release queues"
-        );
-        let Some(mut queue) = final_queue.or(queue) else {
-            return;
-        };
-
-        #[cfg(feature = "test-smp-holds")]
-        {
-            self.waiting += queue.references();
-            crate::tests::smp_holds::release_waits(self.waiting);
-        }
-        #[cfg(feature = "test-jobs-root")]
-        crate::tests::jobs_root::before_queue_link(&queue, self.current.as_ref());
-        queue.link(self.current.take());
-        self.current = Some(queue);
-    }
-
-    fn pop(&mut self) -> Option<(HandleRef, Option<ObjectId>)> {
-        while let Some(queue) = &mut self.current {
-            #[cfg(feature = "test-jobs-root")]
-            crate::tests::jobs_root::before_queue_release(queue);
-            if let Some(next) = queue.pop() {
-                #[cfg(feature = "test-smp-holds")]
-                {
-                    self.waiting -= 1;
-                }
-                return Some(next);
-            }
-            self.current = self.current.take().and_then(DetachedQueue::free);
-        }
-        None
-    }
+    crate::tests::smp_holds::release_reference(reference.id);
+    let mut released = match completion {
+        Some(process) => release_for(arena, reference, process),
+        None => release_in(arena, reference, None),
+    };
+    let next = if let Some(mut child) = released.queue.take() {
+        prepare_release(arena, &mut child, (Some(queue), payloads));
+        child
+    } else {
+        queue
+    };
+    (released, Some(next))
 }
 
 /// Drops a reference that a mapping held.
@@ -1704,8 +1710,7 @@ fn close_file(file: &vfs::OpenFile) {
 }
 
 /// Destroys an object that just lost its last reference, outside the lock.
-/// Returns any queue backing that still holds references.
-fn finalize(object: Object, completion: Option<ObjectId>) -> Option<DetachedQueue> {
+fn finalize(object: Object) {
     match object {
         Object::Process(_) => panic!("a process was destroyed outside the reaper"),
         Object::WaitSet(_) => panic!("a wait set was destroyed before its entries (W2)"),
@@ -1721,9 +1726,7 @@ fn finalize(object: Object, completion: Option<ObjectId>) -> Option<DetachedQueu
             close_file(&file.description);
         }
         Object::Directory(node) => filesystem::close(node),
-        // The handles in undelivered messages go with it; the peer learns
-        // it is gone.
-        Object::Channel(endpoint) => return ipc::finalize(endpoint, completion),
+        Object::Channel(_) => panic!("a retiring endpoint detaches under OBJECTS"),
         // A thread without references has stopped, so its slot is free. A device
         // without references has left the registry, or is stuck there.
         Object::Thread(mut thread) => {
@@ -1746,5 +1749,4 @@ fn finalize(object: Object, completion: Option<ObjectId>) -> Option<DetachedQueu
         | Object::Interrupt(_)
         | Object::FaultPort(_) => {}
     }
-    None
 }

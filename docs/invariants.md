@@ -392,8 +392,8 @@ cited below.
     this order. A CPU that looks for user threads checks either as the condition of a wait (S6).
   - The kernel thread is the idle context of the boot CPU, and all its waits follow these
     steps. It looks for the end of its own wait first, then for user threads, and then for
-    work of the reaper. A wait for the disk turn omits the look for reaper work,
-    which can need the same turn. The wake flag belongs to the idle step of the executor alone, which
+    work of the reaper. The disk wait also looks for a grant to the reaper,
+    which can be ahead of the shell. The wake flag belongs to the idle step of the executor alone, which
     reads and clears it in one operation. Every tick and every device interrupt of the boot
     CPU sets the flag, so another wait that looked at it would never halt.
   - The condition of such a wait does not take the kernel lock. Interrupts are off, the boot
@@ -1024,7 +1024,7 @@ and `handles` QEMU cases check these rules.
 - **O1 — Every held id owns a reference.** Each handle-table entry (kernel or
   process), a process's reference to its address space and to each created or
   live thread, a live thread's reference to its process, the reaper's reference to
-  an ended process or closed fault port (O7), and each
+  an ended process, a closed fault port, or a thread with handed-off work (O7), and each
   mapping of a memory object owns exactly one arena reference. Fault-port
   bindings and the links of stopped threads are identities without references. An unfinished
   mapping change also holds one reference to its target address space. A queued
@@ -1053,8 +1053,8 @@ and `handles` QEMU cases check these rules.
   for user memory, and prepare all places for a batch in the ready hold
   before publication. The cap and allocation failure return `OutOfMemory`
   (`limits`, `mem-negative`).
-- **O3 — Destruction happens outside the lock.** Destroyed objects leave the
-  arena under `OBJECTS`, and are finalized after it is released:
+- **O3 — The release hold detaches work.** Objects leave the arena under
+  `OBJECTS`. Work that can wait or free unbounded backing runs outside this hold:
   - the reaper detaches an ended address space's memory from the arena object.
     A separate hold removes the root registration and returns its charge.
     The page tables go before the objects of the mappings. The last reference
@@ -1066,7 +1066,8 @@ and `handles` QEMU cases check these rules.
     even if other handles keep the endpoint alive (X2). An empty queue stays
     until the endpoint's last reference goes. A detached queue
     keeps its own backing and charge past release or reuse of the arena
-    slot. Each hold releases at most one carried reference (ADR 0070).
+    slot. The release hold detaches the endpoint and records queue backing.
+    Each subsequent hold releases at most one carried reference (ADR 0070).
 
   A process is not destroyed this way. The reaper takes it apart in steps, and
   each step ends with at most one release outside the lock (O7). Its process
@@ -1176,19 +1177,20 @@ and `handles` QEMU cases check these rules.
   - A settled process keeps its exit record, label, name, and whether its first thread started.
     It is gone when no handle is left and every process that it dropped is gone.
   - The ended processes get one step each in turn. The place of each walk is in
-    the process. A step that waits for the disk turn delays the next steps.
+    the process. A disk step blocks its job while other jobs advance.
   - Whoever gives it work on another CPU publishes it before checking whether
     to nudge the boot CPU (I4). An idle reaper reads only the published hints and
     device deadlines. Each queue clears its hint in the same hold that removes
     its last entry. The scheduler publishes a stopped slot after its last CPU
     claim goes away (S4, ADR 0070).
   - It releases at most one reference in each step. It allocates nothing and
-    needs no free slot of any table. Its lists are the tables themselves and a link
-    in each process, so it needs no array that grows with them.
+    needs no free slot of any table. Its ready and disk lists use one link in
+    each process or handed-off thread object.
   - A `close` takes the closed wait sets apart up to its own one. Each later one has a
     `close` of its own, or the reaper takes it if that thread has to stop.
   - The reaper takes one step at a time and rotates among closed wait sets,
-    closed fault ports, stopped threads, and ended processes. It skips empty
+    closed fault ports, stopped threads, ready jobs, granted disk work, and
+    stack reclamation. It skips empty
     queues and remembers the next queue across ticks. A process waits before
     closing its handles and before settling until its queued wait sets finish
     closing. One fault-port step moves at most 16 stopped threads of one
@@ -1218,8 +1220,8 @@ and `handles` QEMU cases check these rules.
   - After these steps, each turn gives every device that is due one short step of its
     withdrawal (D12) or its reset (D10). After a confirmed reset its pins go in the same turn, one
     reference in each hold, until the tick count has changed (D14). A reset waiting for a
-    device yields between steps. A reaper step waiting for the disk turn delays device work
-    and the settling of processes until the disk turn is granted and the step finishes.
+    device yields between steps. Waiting for the reaper's disk grant leaves
+    other jobs and device work ready to run.
   - Checked by the `delegate-end`, `last-close`, `stop`, and `tickets` cases, beside a device
     by `udev-reset`, as the driver of one by `udev-stop`, and with wait sets by `waitset`.
   - The `linux-probe` case checks that the service can end a guest and
@@ -1489,8 +1491,8 @@ rules.
   executor wake ends the idle step, the kernel thread gives ready user threads
   and the reaper one turn before polling the executor again. A kernel
   wait for the disk, console, or a peer gives user threads and devices a turn.
-  It also advances reaper steps that can finish without the disk, unless the
-  reaper already owns the outer call. Device withdrawal polls pending tickets
+  It also advances ready reaper steps, including a granted disk close, unless
+  a reaper or device step already owns the outer call. Device withdrawal polls pending tickets
   between steps. The shell is never polled from its own wait.
   The reaper gives user threads the CPU again
   after the step in which a tick has come. O7 names the steps that can take longer.
@@ -1592,7 +1594,8 @@ rules.
   - The cleanup park for the disk turn ends when this thread becomes its owner.
     Other wakes and marks leave it parked. The kernel thread can wait for the
     disk turn, running user threads and checking the owner without taking `OBJECTS`.
-    It runs no reaper work from that wait.
+    Between idle looks the kernel thread gives the reaper a turn. The
+    shell and reaper have distinct positions in the disk FIFO.
   - The deadline of `channel_call`, `object_wait`, `thread_wait`,
     `device_wait`, `interrupt_wait`, `atomic_wait`, and `wait_set_wait` is a time of the monotonic clock in nanoseconds.
     The call rounds it up to a tick once, before its first round, and later rounds use that
@@ -1654,7 +1657,7 @@ rules.
   `WaitList` holds the waiters of address-space pages and words, memory-object
   words, processes, threads, fault ports, devices, interrupts, channels, wait sets, open
   files, and the shared disk turn through prepaid per-slot `WaitLink` nodes
-  (plus one kernel-thread link for the disk turn) guarded strictly by each
+  (plus separate shell and reaper links for the disk turn) guarded strictly by each
   list's owning lock (never `SCHEDULER`); a thread withdraws every link under
   its owner's lock before reusing it or stopping, destroyed objects drain their
   lists under their own locks before freeing storage, and wakes drain in fixed
@@ -1846,7 +1849,7 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   kernel lock and uses only kernel memory (U7). The kernel lock serializes
   registration and handover. Each open file and the shared disk turn keep an
   intrusive non-allocating FIFO `WaitList` over prepaid `WaitLink` nodes (plus
-  one static link for the boot kernel thread), identifying every owner and
+  distinct static links for the shell and reaper), identifying every owner and
   waiter by generational `ThreadPlace`. Release pops the oldest eligible
   waiter, skips any non-cleanup waiter already marked to stop (waking it so it
   exits promptly), installs the next owner, and wakes it in the same hold. A
@@ -2135,6 +2138,9 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     payer and any teardown completion. Process, address-space and device
     teardown remain with their respective owners (O7, D11, ADR 0070).
     A native ring returns empty to the pair if an end survives the drain.
+    A marked driver hands the chain to the reaper before stopping. Its
+    thread object keeps the pending chain after the last thread handle
+    closes. Its process cannot start teardown while the chain remains.
   - A `channel_call` that ends without delivery gives back nine references at
     most: its endpoint and the eight handles of a reply. A send that discards a
     reply gives back its eight handles. Each of these references is a release of

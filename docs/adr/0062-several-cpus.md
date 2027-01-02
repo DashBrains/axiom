@@ -566,20 +566,11 @@ sets it, so a wait that looked at it would never halt. The idle step no longer c
 could wipe out a wake from another CPU.
 
 A single cooperative step serves the console, disk, and confirmation waits.
-It returns to the same stack after giving ready user threads a turn. With
-interrupts on it advances the reaper and device work. The reaper skips a
-process step that could close the last file or directory reference, including
-one carried by a queued endpoint. It can take apart wait sets and fault
-ports, free stopped thread stacks, withdraw process rights, and settle a
-process after its last release. A process with a deferred step goes to the
-back of its queue. The disk wait looks again at each tick even when no user
-thread is ready.
-
-The reaper may itself have joined the disk queue to finish a release. In that
-wait the outer call remains the owner of the reaper, and only device work and
-user threads advance. No wait polls the shell or the executor. Device progress
-uses neither the console lock nor the disk turn, and the disk owner can finish
-without either the shell or the reaper.
+It gives ready user threads a turn and advances the reaper and devices.
+The reaper's independent disk waiter can be queued beside the shell's
+waiter. Only the head of the reaper's disk list needs its grant
+([ADR 0070](0070-detached-channel-queues.md#handoff-and-disk-turns)).
+No wait polls the shell or executor. The disk owner can finish without either.
 
 ### Ending threads on other CPUs
 

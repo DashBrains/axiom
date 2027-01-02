@@ -9,7 +9,7 @@ use object_arena::ObjectId;
 use super::{Message, MessageQueue, NativeMessage, Payload};
 use crate::memory::heap;
 use crate::objects::jobs::{Charge, Charged};
-use crate::objects::{self, HandleRef, ObjectArena};
+use crate::objects::{HandleRef, ObjectArena};
 
 struct Work {
     completion: Option<ObjectId>,
@@ -21,6 +21,8 @@ pub(super) struct Record<Q> {
     pub(super) queue: Q,
     charge: Option<Charge>,
     work: Option<Work>,
+    #[cfg(feature = "job-recount")]
+    recount_slot: usize,
 }
 
 impl<Q> Record<Q> {
@@ -29,25 +31,36 @@ impl<Q> Record<Q> {
         external_bytes: usize,
         initialize: impl FnOnce(Box<MaybeUninit<Self>>) -> Result<Box<Self>, AxiomError>,
     ) -> Result<Box<Self>, AxiomError> {
-        let stage = arena.stage(size_of::<Self>() + external_bytes, || {
+        #[cfg(feature = "job-recount")]
+        let recount_slot = arena.queue_recount.reserve()?;
+        let stage = match arena.stage(size_of::<Self>() + external_bytes, || {
             initialize(heap::allocate_uninit()?)
-        })?;
+        }) {
+            Ok(stage) => stage,
+            Err(error) => {
+                #[cfg(feature = "job-recount")]
+                arena.queue_recount.free(recount_slot);
+                return Err(error);
+            }
+        };
         let Charged { mut value, charge } = stage.commit(arena);
         value.charge = Some(charge);
+        #[cfg(feature = "job-recount")]
+        {
+            value.recount_slot = recount_slot;
+        }
         Ok(value)
     }
 
-    pub(super) fn free_in(self: Box<Self>, arena: &mut ObjectArena) {
-        arena.give_back(self.deallocate());
-    }
-
-    fn deallocate(mut self: Box<Self>) -> Charge {
+    pub(super) fn free_in(mut self: Box<Self>, arena: &mut ObjectArena) {
+        #[cfg(feature = "job-recount")]
+        arena.queue_recount.free(self.recount_slot);
         let charge = self
             .charge
             .take()
             .unwrap_or_else(|| panic!("queue backing already refunded"));
         drop(self);
-        charge
+        arena.give_back(charge);
     }
 }
 
@@ -73,6 +86,8 @@ impl Record<MessageQueue> {
                     queue,
                     charge: None,
                     work: None,
+                    #[cfg(feature = "job-recount")]
+                    recount_slot: usize::MAX,
                 },
             ))
         })
@@ -127,6 +142,14 @@ impl NativeQueue {
         for index in 0..QUEUE_MESSAGES {
             // SAFETY: each offset is a distinct uninitialized slot of that array.
             unsafe { slots.wrapping_add(index).write(None) };
+        }
+
+        #[cfg(feature = "job-recount")]
+        {
+            // SAFETY: the raw reference only names the field in the box.
+            let slot = unsafe { &raw mut (*record).recount_slot };
+            // SAFETY: the aligned field is still uninitialized.
+            unsafe { slot.write(usize::MAX) };
         }
 
         // SAFETY: every field and array element has been initialized once.
@@ -225,14 +248,27 @@ impl NativeMessages {
 /// A queue that no longer belongs to the arena entry that created it.
 /// Both variants own their backing, payer token, and remaining references.
 #[must_use = "detached work must be drained and refunded"]
-pub(crate) struct DetachedQueue(
-    Backing,
-    #[cfg(feature = "job-recount")] super::recount::Detached,
-);
+pub(crate) struct DetachedQueue(Backing);
 
 enum Backing {
     Native(Box<Record<NativeMessages>>),
     Legacy(Box<Record<MessageQueue>>),
+}
+
+/// Payloads leave the queue under OBJECTS and are freed before its next reference.
+pub(crate) struct QueuePayloads {
+    payloads: [Payload; QUEUE_MESSAGES],
+    // The refund guard drops after the payloads, in field order.
+    #[cfg(feature = "job-recount")]
+    refund: Option<super::recount::Detached>,
+}
+
+impl QueuePayloads {
+    pub(crate) const EMPTY: Self = Self {
+        payloads: [const { Payload::EMPTY }; QUEUE_MESSAGES],
+        #[cfg(feature = "job-recount")]
+        refund: None,
+    };
 }
 
 impl DetachedQueue {
@@ -241,11 +277,7 @@ impl DetachedQueue {
     }
 
     fn new(backing: Backing, completion: Option<ObjectId>) -> Self {
-        let mut queue = Self(
-            backing,
-            #[cfg(feature = "job-recount")]
-            super::recount::Detached::new(),
-        );
+        let mut queue = Self(backing);
         *queue.work() = Some(Work {
             completion,
             next: None,
@@ -253,19 +285,74 @@ impl DetachedQueue {
         queue
     }
 
-    pub(crate) fn link(&mut self, next: Option<Self>) {
-        if let Backing::Native(record) = &mut self.0 {
-            // Return the message bytes before closing any carried handle.
-            for message in record.queue.slots.iter_mut().flatten() {
-                drop(core::mem::replace(&mut message.payload, Payload::EMPTY));
-            }
+    /// Publishes backing in the hold that removed it from the endpoint.
+    pub(crate) fn publish(_arena: &mut ObjectArena, queue: Option<Self>) -> Option<Self> {
+        #[cfg(feature = "job-recount")]
+        if let Some(queue) = &queue {
+            let slot = match &queue.0 {
+                Backing::Native(record) => record.recount_slot,
+                Backing::Legacy(record) => record.recount_slot,
+            };
+            let (fixed, payload, _) = queue.chain_backing();
+            _arena.queue_recount.detach(slot, (fixed, payload));
         }
+        queue
+    }
+
+    pub(crate) fn link(
+        &mut self,
+        _arena: &mut ObjectArena,
+        (next, batch): (Option<Self>, &mut QueuePayloads),
+    ) -> bool {
+        let carries = match &mut self.0 {
+            Backing::Native(record) => {
+                #[cfg(feature = "job-recount")]
+                {
+                    batch.refund = Some(super::recount::Detached::new());
+                    _arena.queue_recount.clear_payload(record.recount_slot);
+                }
+                for (payload, message) in batch
+                    .payloads
+                    .iter_mut()
+                    .zip(record.queue.slots.iter_mut().flatten())
+                {
+                    *payload = core::mem::replace(&mut message.payload, Payload::EMPTY);
+                }
+                record
+                    .queue
+                    .slots
+                    .iter()
+                    .flatten()
+                    .any(|message| message.count != 0)
+            }
+            Backing::Legacy(record) => record.queue.queued_handles() != 0,
+        };
         let work = self
             .work()
             .as_mut()
             .unwrap_or_else(|| panic!("the queue has no detached work"));
         debug_assert!(work.next.is_none(), "linking a queue twice");
         work.next = next;
+        carries
+    }
+
+    /// Appends a later detachment from this marked thread's current syscall.
+    pub(crate) fn append(&mut self, later: Self) {
+        let mut queue = self;
+        loop {
+            let next = &mut queue
+                .work()
+                .as_mut()
+                .unwrap_or_else(|| panic!("detached work"))
+                .next;
+            match next {
+                Some(next) => queue = next,
+                None => {
+                    *next = Some(later);
+                    break;
+                }
+            }
+        }
     }
 
     fn work(&mut self) -> &mut Option<Work> {
@@ -291,29 +378,29 @@ impl DetachedQueue {
         Some((reference, completion))
     }
 
-    pub(crate) fn free(mut self) -> Option<Self> {
+    pub(crate) fn free(mut self, arena: &mut ObjectArena) -> Option<Self> {
         let empty = match &self.0 {
             Backing::Native(record) => record.queue.len == 0,
             Backing::Legacy(record) => record.queue.is_empty(),
         };
         assert!(empty, "a freed queue still contains messages");
         let next = self.work().take().and_then(|work| work.next);
-        #[cfg(feature = "job-recount")]
-        let _activity = self.1;
-        let charge = match self.0 {
+        match self.0 {
             Backing::Native(mut record) => {
                 if let Some(home) = record.queue.home.take() {
-                    let returned = objects::with_objects(|arena, _| restore(arena, home, record));
-                    let Some(spare) = returned else {
+                    #[cfg(feature = "job-recount")]
+                    let slot = record.recount_slot;
+                    let Some(spare) = restore(arena, home, record) else {
+                        #[cfg(feature = "job-recount")]
+                        arena.queue_recount.restore(slot);
                         return next;
                     };
                     record = spare;
                 }
-                record.deallocate()
+                record.free_in(arena);
             }
-            Backing::Legacy(record) => record.deallocate(),
-        };
-        objects::with_objects(|arena, _| arena.give_back(charge));
+            Backing::Legacy(record) => record.free_in(arena),
+        }
         next
     }
 
@@ -356,6 +443,19 @@ impl DetachedQueue {
                 .sum(),
             Backing::Legacy(record) => record.queue.queued_handles(),
         }
+    }
+
+    #[cfg(feature = "test-smp-holds")]
+    pub(crate) fn chain_references(&self) -> usize {
+        let work = match &self.0 {
+            Backing::Native(record) => &record.work,
+            Backing::Legacy(record) => &record.work,
+        };
+        self.references()
+            + work
+                .as_ref()
+                .and_then(|work| work.next.as_ref())
+                .map_or(0, Self::chain_references)
     }
 }
 

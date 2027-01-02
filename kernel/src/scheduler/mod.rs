@@ -317,9 +317,10 @@ struct KernelSlot {
     switch_ins: AtomicU64,
     wait_link: UnsafeCell<WaitLink>,
     walk_cursor: UnsafeCell<WaitLink>,
+    reaper_disk: UnsafeCell<WaitLink>,
 }
 
-// SAFETY: `wait_link` is accessed exclusively under `OBJECTS` for disk turns;
+// SAFETY: `wait_link` and `reaper_disk` are accessed under `OBJECTS` for disk turns;
 // `walk_cursor` is accessed exclusively under the owning lock of the `WaitList`
 // the kernel thread is walking.
 unsafe impl Sync for KernelSlot {}
@@ -331,6 +332,7 @@ static KERNEL_SLOT: KernelSlot = KernelSlot {
     switch_ins: AtomicU64::new(0),
     wait_link: UnsafeCell::new(WaitLink::EMPTY),
     walk_cursor: UnsafeCell::new(WaitLink::EMPTY),
+    reaper_disk: UnsafeCell::new(WaitLink::EMPTY),
 };
 
 static SLABS: [AtomicPtr<ThreadSlab>; MAX_SLABS] =
@@ -865,6 +867,12 @@ pub(crate) fn private_word(place: ThreadPlace) -> &'static objects::word::Privat
 #[inline(never)]
 pub(super) fn kernel_wait_link_cell() -> &'static UnsafeCell<WaitLink> {
     &KERNEL_SLOT.wait_link
+}
+
+pub(crate) use wait_list::REAPER as REAPER_DISK;
+
+fn reaper_disk_link_cell() -> &'static UnsafeCell<WaitLink> {
+    &KERNEL_SLOT.reaper_disk
 }
 
 #[cold]

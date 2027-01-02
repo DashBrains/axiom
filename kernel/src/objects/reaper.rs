@@ -13,8 +13,7 @@
 //!
 //! **Turns.** The processes on the list get one step each in turn, and [`Stage`]
 //! says in each of them how far it is. So one with much to close does not hold up
-//! another one. Each step ends with at most one release after its hold. The release
-//! of a file or directory can wait for the disk turn, and then all others wait too.
+//! another one. A file or directory close joins a separate FIFO for the disk turn.
 //!
 //! **References.** Outside a hold of `OBJECTS`, the references to a process are
 //! its handles, its live threads, and one of the reaper from [`begin`] to
@@ -30,8 +29,7 @@
 //! **Devices.** The first steps of [`tear_down`] stop the devices that the process
 //! drives. Nothing here waits for their resets. Each turn ends with one step for
 //! every device that is being reset ([`device::run`]). So a long teardown holds
-//! up a device only while it waits for the disk turn, and a slow device does not hold
-//! up the end of a process.
+//! up a device only during active disk I/O.
 //!
 //! Nothing here allocates or needs a free slot of any table.
 
@@ -45,11 +43,15 @@ use object_arena::ObjectId;
 use super::{
     HandleRef, HandleState, Object, ObjectArena, Process, ProcessState, Released, arena_error,
     assert_unwatched, conditions, device, drop_reference, fault_port, release_for, release_object,
-    wait_set, with_objects,
+    release_queue_step, wait_set, with_objects,
 };
-use crate::ipc::{self, Endpoint};
+use crate::filesystem::{
+    self,
+    turn::{self, Turn},
+};
+use crate::ipc::{self, DetachedQueue, Endpoint, QueuePayloads};
 use crate::process::{self, UserReturn};
-use crate::scheduler::{self, StoppedThread, clock};
+use crate::scheduler::{self, CallerIdentity, StoppedThread, clock};
 use crate::synchronization::{Lock, LockName};
 
 /// How far the end of a process is. Each step of a stage does what its text says,
@@ -84,7 +86,7 @@ pub(crate) enum Stage {
 }
 
 /// What the reaper keeps in a process.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Teardown {
     stage: Stage,
     /// The process whose call or teardown dropped the last handle.
@@ -96,8 +98,8 @@ pub(crate) struct Teardown {
     served_by: Option<ObjectId>,
     /// Unsettled foreign processes created on this process's fault ports.
     foreign_children: u32,
-    /// The next process on the list.
-    next: Option<ObjectId>,
+    handoffs: usize,
+    work: WorkItem,
 }
 
 impl Teardown {
@@ -112,18 +114,55 @@ impl Teardown {
     }
 }
 
-/// The processes with a step to do, linked through [`Teardown::next`]. The lock is
-/// taken only in a hold of `OBJECTS`, and nothing is taken after it.
-struct Work {
+/// Prepaid for each process and thread. A job belongs to at most one list.
+#[derive(Default)]
+pub(crate) struct WorkItem {
+    next: Option<ObjectId>,
+    queue: Option<DetachedQueue>,
+    disk: Option<DiskClose>,
+}
+
+enum DiskClose {
+    File(vfs::OpenFile),
+    Directory(vfs::NodeId),
+}
+
+enum List {
+    Ready,
+    Disk,
+}
+
+struct Queue {
     first: Option<ObjectId>,
     last: Option<ObjectId>,
+}
+
+impl Queue {
+    const EMPTY: Self = Self {
+        first: None,
+        last: None,
+    };
+}
+
+struct Work {
+    ready: Queue,
+    disk: Queue,
+}
+
+impl Work {
+    fn list(&mut self, list: List) -> &mut Queue {
+        match list {
+            List::Ready => &mut self.ready,
+            List::Disk => &mut self.disk,
+        }
+    }
 }
 
 static WORK: Lock<Work> = Lock::new(
     LockName::Reaper,
     Work {
-        first: None,
-        last: None,
+        ready: Queue::EMPTY,
+        disk: Queue::EMPTY,
     },
 );
 
@@ -158,17 +197,23 @@ pub(crate) fn has_work() -> bool {
 }
 
 fn has_reap_work() -> bool {
-    PENDING.pending()
+    turn::reaper_granted()
+        || PENDING.pending()
         || fault_port::has_work()
         || wait_set::has_work()
         || scheduler::has_stopped_thread()
         || process::usermode::reclaim_ready()
 }
 
-// Only the boot kernel thread runs these loops. A step can wait for the disk
-// or a peer, so each loop stays owned by its outer call until it returns.
+// A step that performs I/O can yield. Its outer call owns the loop until it returns.
 static REAPING: AtomicBool = AtomicBool::new(false);
 static DEVICES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn assert_can_wait_for_disk() {
+    // Reaping uses its granted turn directly, and device work releases only memory pins.
+    // Neither path may enter this wait while its outer loop owns the kernel stack.
+    assert!(!REAPING.load(Ordering::Relaxed) && !DEVICES.load(Ordering::Relaxed));
+}
 
 struct Running<'a>(&'a AtomicBool);
 
@@ -188,9 +233,9 @@ impl Drop for Running<'_> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Disk {
-    Allowed,
-    Forbidden,
+enum StackReclaim {
+    Reclaim,
+    KeepStacks,
 }
 
 /// Runs steps through the current tick, then gives devices a round.
@@ -199,20 +244,19 @@ pub(crate) fn run() {
         && let Some(_active) = Running::start(&REAPING)
     {
         let start = clock::ticks();
-        while step(Disk::Allowed) && clock::ticks() == start {}
+        while step(StackReclaim::Reclaim) && clock::ticks() == start {}
     }
 
     run_devices();
 }
 
-/// Runs a process step only if it can finish without the disk, and polls
-/// withdrawals and resets without waiting for them.
+/// Advances one ready step and polls device withdrawals and resets.
 pub(crate) fn run_while_waiting() {
     if !DEVICES.load(Ordering::Relaxed)
         && has_reap_work()
         && let Some(_active) = Running::start(&REAPING)
     {
-        step(Disk::Forbidden);
+        step(StackReclaim::KeepStacks);
     }
     run_devices();
 }
@@ -239,13 +283,13 @@ fn run_devices() {
     feature = "test-waitset"
 ))]
 pub(crate) fn run_one_step() {
-    step(Disk::Allowed);
+    step(StackReclaim::Reclaim);
 }
 
 /// Runs one step and reports whether any reaper queue had work.
 #[cfg(any(feature = "test-tickets", feature = "test-tickets-stop"))]
 pub(crate) fn try_run_one_step() -> bool {
-    step(Disk::Allowed)
+    step(StackReclaim::Reclaim)
 }
 
 /// Process held out of the reaper queue before its first teardown step
@@ -260,8 +304,10 @@ pub(crate) fn hold_process(id: Option<ObjectId>) {
 
 #[cfg(feature = "test-tickets")]
 pub(crate) fn release_held(id: ObjectId) {
-    *HELD.lock() = None;
-    with_objects(|arena, _| enqueue(arena, id));
+    with_objects(|arena, _| {
+        *HELD.lock() = None;
+        start_teardown(arena, id);
+    });
 }
 
 /// Records that the new foreign process `foreign` is served by `server`.
@@ -292,14 +338,10 @@ pub(crate) fn drive_until_gone(id: ObjectId) {
 }
 
 /// Gives each nonempty queue a turn, even when a single step takes a full tick.
-fn step(disk: Disk) -> bool {
+fn step(stacks: StackReclaim) -> bool {
     // Only the boot CPU's kernel thread advances the cursor.
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    const QUEUES: usize = 4;
-
-    if disk == Disk::Allowed && process::usermode::reclaim_ready() {
-        return process::usermode::reclaim_stack_batch() != 0;
-    }
+    const QUEUES: usize = 6;
 
     let first = NEXT.load(Ordering::Relaxed);
     for offset in 0..QUEUES {
@@ -308,7 +350,13 @@ fn step(disk: Disk) -> bool {
             0 => closed_set(),
             1 => closed_port(),
             2 => stopped_thread(),
-            _ => ended_process(disk),
+            3 => ready_job(),
+            4 => disk_job(),
+            _ => {
+                stacks == StackReclaim::Reclaim
+                    && process::usermode::reclaim_ready()
+                    && process::usermode::reclaim_stack_batch() != 0
+            }
         };
         if advanced {
             NEXT.store((index + 1) % QUEUES, Ordering::Relaxed);
@@ -349,17 +397,159 @@ fn stopped_thread() -> bool {
     scheduler::has_stopped_thread() && with_objects(|arena, _| reap_thread(arena))
 }
 
-fn ended_process(disk: Disk) -> bool {
+pub(super) fn handover(arena: &mut ObjectArena, caller: CallerIdentity, queue: DetachedQueue) {
+    #[cfg(feature = "test-smp-holds")]
+    crate::tests::smp_holds::handed_off(queue.chain_references());
+    let item = work_item(arena, caller.thread);
+    if let Some(pending) = &mut item.queue {
+        pending.append(queue);
+        return;
+    }
+    assert!(item.disk.is_none(), "a disk step keeps its queue");
+    item.queue = Some(queue);
+    arena
+        .retain(caller.thread)
+        .unwrap_or_else(|_| panic!("a handoff retains its driver"));
+    process(arena, caller.process).teardown.handoffs += 1;
+    enqueue(arena, caller.thread);
+}
+
+fn ready_job() -> bool {
     if !PENDING.pending() {
         return false;
     }
-
-    let Some((id, part)) = with_objects(|arena, _| tear_down(arena, disk)) else {
+    #[cfg(feature = "test-smp-holds")]
+    crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Reap);
+    let mut payloads = QueuePayloads::EMPTY;
+    let Some((part, request_disk)) = with_objects(|arena, _| {
+        let id = dequeue(arena, List::Ready)?;
+        #[cfg(feature = "thread-hooks")]
+        if crate::tests::hooks::skips_turn(id) {
+            enqueue(arena, id);
+            return Some((Released::NOTHING, false));
+        }
+        let part = if let Some(queue) = work_item(arena, id).queue.take() {
+            let (part, next) = release_queue_step(arena, queue, &mut payloads);
+            work_item(arena, id).queue = next;
+            part
+        } else {
+            tear_down(arena, id)
+        };
+        Some(complete_step(arena, id, (part, &mut payloads)))
+    }) else {
         return false;
     };
-    // If this was the last handle to a process, that one is linked already.
-    part.finish_for(id);
+
+    drop(payloads);
+    if request_disk {
+        turn::request_reaper();
+        #[cfg(feature = "test-smp-files")]
+        crate::tests::smp_files::deferred_disk_release();
+    }
+    let _ = part.finish();
     true
+}
+
+fn complete_step(
+    arena: &mut ObjectArena,
+    id: ObjectId,
+    (mut part, payloads): (Released, &mut QueuePayloads),
+) -> (Released, bool) {
+    if let Some(mut queue) = part.queue.take() {
+        work_item(arena, id).queue = if queue.link(arena, (None, payloads)) {
+            Some(queue)
+        } else {
+            assert!(queue.pop().is_none());
+            queue.free(arena)
+        };
+    }
+    let disk = match part.object.take() {
+        Some(Object::File(file)) => {
+            assert!(
+                file.turn_owner == scheduler::ThreadPlace::NONE && file.turn_waiters.is_empty()
+            );
+            Some(DiskClose::File(file.description))
+        }
+        Some(Object::Directory(node)) => Some(DiskClose::Directory(node)),
+        object => {
+            part.object = object;
+            None
+        }
+    };
+    if let Some(disk) = disk {
+        work_item(arena, id).disk = Some(disk);
+        return (part, append(arena, List::Disk, id));
+    }
+    resume(arena, id);
+    (part, false)
+}
+
+fn disk_job() -> bool {
+    if !turn::reaper_granted() {
+        return false;
+    }
+
+    let turn = Turn::take_reaper();
+    let (id, disk) = with_objects(|arena, _| {
+        let id = dequeue(arena, List::Disk).unwrap_or_else(|| panic!("a grant needs disk work"));
+        let disk = work_item(arena, id)
+            .disk
+            .take()
+            .unwrap_or_else(|| panic!("a disk job needs a close"));
+        (id, disk)
+    });
+    match disk {
+        DiskClose::File(file) => {
+            if let Err(error) = filesystem::close_file_in(&turn, &file) {
+                crate::console::log(format_args!("objects: sync on close failed: {error:?}\n"));
+            }
+        }
+        DiskClose::Directory(node) => filesystem::close_in(&turn, node),
+    }
+    drop(turn);
+
+    let more = with_objects(|arena, _| {
+        resume(arena, id);
+        WORK.lock().disk.first.is_some()
+    });
+    if more {
+        turn::request_reaper();
+    }
+    true
+}
+
+fn resume(arena: &mut ObjectArena, id: ObjectId) {
+    if let Ok(thread) = process::thread_mut(arena, id) {
+        if thread.releases.queue.is_some() {
+            enqueue(arena, id);
+        } else {
+            let owner = thread.process;
+            let teardown = &mut process(arena, owner).teardown;
+            teardown.handoffs -= 1;
+            if teardown.stage == Stage::Rights {
+                start_teardown(arena, owner);
+            }
+            drop_reference(arena, id);
+        }
+        return;
+    }
+    if arena.get(id).is_ok() {
+        let teardown = &process(arena, id).teardown;
+        if teardown.work.queue.is_some()
+            || matches!(
+                teardown.stage,
+                Stage::Rights
+                    | Stage::Sets { .. }
+                    | Stage::Signals { .. }
+                    | Stage::Handles { .. }
+                    | Stage::Backing
+                    | Stage::Memory
+            )
+            || (teardown.stage == Stage::Settling && teardown.foreign_children == 0)
+        {
+            enqueue(arena, id);
+        }
+    }
 }
 
 /// Takes one stopped thread off its process, and ends the process with its last
@@ -397,31 +587,22 @@ pub(crate) fn begin(arena: &mut ObjectArena, id: ObjectId) {
     if arena.retain(id).is_err() {
         panic!("a process has more references than handles and threads can hold (O7)");
     }
+    start_teardown(arena, id);
+}
+
+fn start_teardown(arena: &mut ObjectArena, id: ObjectId) {
     #[cfg(feature = "test-tickets")]
     if *HELD.lock() == Some(id) {
         return;
     }
-    enqueue(arena, id);
+    if process(arena, id).teardown.handoffs == 0 {
+        enqueue(arena, id);
+    }
 }
 
-/// Does one step for the first process on the list, and puts it at the end.
-/// `None` if the list is empty.
-fn tear_down(arena: &mut ObjectArena, disk: Disk) -> Option<(ObjectId, Released)> {
-    let id = dequeue(arena)?;
-    #[cfg(feature = "thread-hooks")]
-    if crate::tests::hooks::skips_turn(id) {
-        enqueue(arena, id);
-        return Some((id, Released::NOTHING));
-    }
-
+/// Does one step in the teardown of an ended process.
+fn tear_down(arena: &mut ObjectArena, id: ObjectId) -> Released {
     let stage = process(arena, id).teardown.stage;
-    if disk == Disk::Forbidden && step_may_close_file(arena, id, stage) {
-        #[cfg(feature = "test-smp-files")]
-        crate::tests::smp_files::deferred_disk_release();
-        enqueue(arena, id);
-        return None;
-    }
-
     let (part, next) = match stage {
         Stage::Threads | Stage::Left => panic!("a process on the list is not the reaper's (O7)"),
         Stage::Rights if device::stop_one_of(arena, id) => (Released::NOTHING, Stage::Rights),
@@ -442,18 +623,11 @@ fn tear_down(arena: &mut ObjectArena, disk: Disk) -> Option<(ObjectId, Released)
                 drop_reference(arena, space);
                 memory
             });
-            let ending = process(arena, id);
-            ending.teardown.stage = Stage::Settling;
-            if ending.teardown.foreign_children == 0 {
-                enqueue(arena, id);
-            }
-            return Some((
-                id,
-                Released {
-                    space,
-                    ..Released::NOTHING
-                },
-            ));
+            process(arena, id).teardown.stage = Stage::Settling;
+            return Released {
+                space,
+                ..Released::NOTHING
+            };
         }
         // A set closed in teardown may still be on its own queue.
         Stage::Settling if process(arena, id).set_entries != 0 => {
@@ -461,53 +635,16 @@ fn tear_down(arena: &mut ObjectArena, disk: Disk) -> Option<(ObjectId, Released)
         }
         Stage::Settling => {
             settle(arena, id);
-            return Some((id, Released::NOTHING));
+            return Released::NOTHING;
         }
         Stage::Settled => {
             leave(arena, id);
-            return Some((id, Released::NOTHING));
+            return Released::NOTHING;
         }
     };
 
     process(arena, id).teardown.stage = next;
-    enqueue(arena, id);
-    Some((id, part))
-}
-
-/// A channel queue can own files directly or through another endpoint.
-fn step_may_close_file(arena: &mut ObjectArena, id: ObjectId, stage: Stage) -> bool {
-    let may_release_queue = |arena: &ObjectArena, end, rights: Rights| {
-        rights.contains(Rights::READ)
-            && ipc::endpoint(arena, end).is_some_and(|endpoint| endpoint.has_queued_handles())
-    };
-    match stage {
-        Stage::Sets { next } => {
-            // The step after the last set can proceed directly to the first channel.
-            matches!(next_handle(arena, (id, next), is_wait_set), Walk::End)
-                && process(arena, id).closing_sets == 0
-                && matches!(next_handle(arena, (id, 0), is_new_end),
-                    Walk::Found(_, access, end) if may_release_queue(arena, end, access.rights))
-        }
-        Stage::Signals { next } => matches!(next_handle(arena, (id, next), is_new_end),
-            Walk::Found(_, access, end) if may_release_queue(arena, end, access.rights)),
-        Stage::Handles { next } => {
-            let Walk::Found(_, access, object) = next_handle(arena, (id, next), |_, _, _| true)
-            else {
-                return false;
-            };
-            arena.references(object) == Ok(1)
-                && (matches!(access.kind, ObjectKind::File | ObjectKind::Directory)
-                    || ipc::endpoint(arena, object)
-                        .is_some_and(|endpoint| endpoint.has_queued_handles()))
-        }
-        Stage::Threads
-        | Stage::Rights
-        | Stage::Backing
-        | Stage::Memory
-        | Stage::Settling
-        | Stage::Settled
-        | Stage::Left => false,
-    }
+    part
 }
 
 /// Whether an object is an end of a new channel.
@@ -646,7 +783,7 @@ fn release_channel(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Relea
 
     let queue = ipc::finish_loss(arena, (end, access.rights), Some(id));
     close_entry(arena, id, (handle, end));
-    let part = release_object(arena, end, queue);
+    let part = release_object(arena, end, (queue, Some(id)));
     let next = usize::from(handle.index()) + 1;
     (part, Stage::Signals { next })
 }
@@ -816,30 +953,57 @@ fn link(arena: &mut ObjectArena, id: ObjectId, dropper: ObjectId) {
     process(arena, dropper).teardown.drops += 1;
 }
 
-/// Puts the process `id` at the end of the list.
-fn enqueue(arena: &mut ObjectArena, id: ObjectId) {
-    let last = {
-        let mut work = WORK.lock();
-        if work.first.is_none() {
-            work.first = Some(id);
-            PENDING.set();
+fn work_item(arena: &mut ObjectArena, id: ObjectId) -> &mut WorkItem {
+    match arena.get_mut(id) {
+        Ok(Object::Process(process)) => {
+            let [process] = process.as_mut();
+            &mut process.teardown.work
         }
-        work.last.replace(id)
-    };
-    if let Some(last) = last {
-        process(arena, last).teardown.next = Some(id);
+        Ok(Object::Thread(thread)) => {
+            let [thread] = thread.as_mut();
+            &mut thread.releases
+        }
+        _ => panic!("a reaper job needs a process or thread"),
     }
+}
+
+fn enqueue(arena: &mut ObjectArena, id: ObjectId) {
+    append(arena, List::Ready, id);
     scheduler::work_for_kernel_thread();
 }
 
-/// Takes the first process off the list.
-fn dequeue(arena: &mut ObjectArena) -> Option<ObjectId> {
+fn append(arena: &mut ObjectArena, list: List, id: ObjectId) -> bool {
     let mut work = WORK.lock();
-    let first = work.first?;
-    work.first = process(arena, first).teardown.next.take();
-    if work.first.is_none() {
-        work.last = None;
-        PENDING.clear();
+    assert!(
+        work_item(arena, id).next.is_none()
+            && work.ready.last != Some(id)
+            && work.disk.last != Some(id),
+        "a reaper job cannot be queued twice"
+    );
+    let ready = matches!(list, List::Ready);
+    let queue = work.list(list);
+    if let Some(last) = queue.last.replace(id) {
+        work_item(arena, last).next = Some(id);
+        return false;
+    }
+    queue.first = Some(id);
+    if ready {
+        PENDING.set();
+    }
+    true
+}
+
+fn dequeue(arena: &mut ObjectArena, list: List) -> Option<ObjectId> {
+    let mut work = WORK.lock();
+    let ready = matches!(list, List::Ready);
+    let queue = work.list(list);
+    let first = queue.first?;
+    queue.first = work_item(arena, first).next.take();
+    if queue.first.is_none() {
+        queue.last = None;
+        if ready {
+            PENDING.clear();
+        }
     }
     Some(first)
 }

@@ -13,11 +13,13 @@ use object_arena::ObjectId;
 
 const LINK_SHIFT: u32 = 3;
 const LINK_MASK: usize = (1 << LINK_SHIFT) - 1;
+pub(crate) const REAPER: ThreadPlace = ThreadPlace::new(u16::MAX - 1, 2);
+const REAPER_LINK: u16 = u16::MAX - 3;
 const KERNEL_CURSOR_LINK: u16 = u16::MAX - 2;
 const KERNEL_LINK: u16 = u16::MAX - 1;
 const NONE_LINK: u16 = u16::MAX;
 const _: () = assert!(MAX_WAIT <= (1 << LINK_SHIFT));
-const _: () = assert!((super::USER_THREADS << LINK_SHIFT) < KERNEL_CURSOR_LINK as usize);
+const _: () = assert!((super::USER_THREADS << LINK_SHIFT) < REAPER_LINK as usize);
 
 /// Prepaid intrusive link owned by one registration slot of a [`super::ThreadSlot`].
 /// A linked node with `place == ThreadPlace::NONE` is a multi-part walk marker
@@ -382,6 +384,8 @@ fn encode(slot: usize, link: usize) -> u16 {
 fn single_node(place: ThreadPlace) -> (u16, &'static UnsafeCell<WaitLink>) {
     if place == ThreadPlace::KERNEL {
         (KERNEL_LINK, super::kernel_wait_link_cell())
+    } else if place == REAPER {
+        (REAPER_LINK, super::reaper_disk_link_cell())
     } else {
         debug_assert!(place.is_user());
         (
@@ -394,16 +398,16 @@ fn single_node(place: ThreadPlace) -> (u16, &'static UnsafeCell<WaitLink>) {
 #[cold]
 #[inline(never)]
 fn special_link_cell(id: u16) -> &'static UnsafeCell<WaitLink> {
-    if id == KERNEL_LINK {
-        super::kernel_wait_link_cell()
-    } else {
-        super::kernel_walk_cursor_cell()
+    match id {
+        KERNEL_LINK => super::kernel_wait_link_cell(),
+        REAPER_LINK => super::reaper_disk_link_cell(),
+        _ => super::kernel_walk_cursor_cell(),
     }
 }
 
 #[inline(always)]
 fn link_cell(id: u16) -> &'static UnsafeCell<WaitLink> {
-    if id >= KERNEL_CURSOR_LINK {
+    if id >= REAPER_LINK {
         return special_link_cell(id);
     }
     let raw = usize::from(id);

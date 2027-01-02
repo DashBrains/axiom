@@ -41,6 +41,7 @@ static GATE: AtomicUsize = AtomicUsize::new(0);
 static PEER_SENT: AtomicBool = AtomicBool::new(false);
 static PEER_WOKEN: AtomicBool = AtomicBool::new(false);
 static PEER_HALTING: AtomicBool = AtomicBool::new(false);
+static HANDOFF_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
 static END_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
 static BOOT_HALTING: AtomicBool = AtomicBool::new(false);
 static HOLD_IDLE: AtomicBool = AtomicBool::new(false);
@@ -66,10 +67,46 @@ pub(crate) fn pair_commit() {
     }
 }
 
+pub(crate) fn before_queue_handoff() {
+    if HANDOFF_SLOT.load(Ordering::Acquire) == scheduler::current_slot() {
+        spin_until(|| BOOT_HALTING.load(Ordering::Acquire));
+        process::exit_thread(0);
+    }
+}
+
+pub(crate) fn after_queue_handoff() {
+    if HANDOFF_SLOT.load(Ordering::Acquire) == scheduler::current_slot() {
+        // Only queue publication can wake the boot CPU before this thread stops.
+        spin_until(|| HANDOFF_SLOT.load(Ordering::Acquire) == usize::MAX);
+    }
+}
+
+fn release_wakes_reaper(checks: &mut Checks, driver: &mut Proxy) {
+    let (outer, read) = pair(driver, 16, 1);
+    let (_, carried) = pair(driver, 16, 0);
+    let id = end_id(driver, carried);
+    super::super::msg::send(driver, outer, b"", &[moving(carried, ALL)])
+        .expect("carry an endpoint");
+
+    testing::with_timer_stopped(|| {
+        BOOT_HALTING.store(false, Ordering::Relaxed);
+        HANDOFF_SLOT.store(driver.slot(), Ordering::Release);
+        driver.post(syscall::CLOSE, [raw(read), 0, 0, 0, 0]);
+        while process::is_live(id) {
+            scheduler::kernel_wait(|| false);
+        }
+        HANDOFF_SLOT.store(usize::MAX, Ordering::Release);
+        assert_eq!(driver.end(), UserReturn::Exited(0));
+    });
+    checks.pass("a remote queue handoff wakes the halted reaper before the driver stops");
+}
+
 pub(super) fn before_halt() {
     let index = arch::cpu_index();
     if index == CpuIndex::BOOT {
-        if END_SLOT.load(Ordering::Acquire) != usize::MAX {
+        if END_SLOT.load(Ordering::Acquire) != usize::MAX
+            || HANDOFF_SLOT.load(Ordering::Acquire) != usize::MAX
+        {
             BOOT_HALTING.store(true, Ordering::Release);
         }
     } else {
@@ -918,6 +955,7 @@ pub(super) fn run() {
             send(&mut sender, left, b"closed"),
             Err(AxiomError::PeerClosed)
         );
+        BOOT_HALTING.store(false, Ordering::Relaxed);
         END_SLOT.store(receiver.slot(), Ordering::Release);
         receiver.post(syscall::EXIT, [42, 0, 0, 0, 0]);
         assert_eq!(receiver.end(), UserReturn::Exited(42));
@@ -952,6 +990,9 @@ pub(super) fn run() {
         sender_place,
         successor.1,
     ));
+    let ((mut driver, _), driver_place) = Proxy::on_cpu(cpu(2), &[]);
+    release_wakes_reaper(&mut checks, &mut driver);
+    drop((driver, driver_place));
     wake_three(&mut checks);
     pass_on_one_wake(&mut checks);
     native_pair_races(&mut checks);

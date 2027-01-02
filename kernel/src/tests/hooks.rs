@@ -797,6 +797,8 @@ pub(super) fn warm_up() {
 pub(super) fn resources() -> (super::Counts, usize) {
     let heap = crate::memory::stats().expect("memory stats").heap_used;
     let retained = crate::memory::root_registry_bytes() + scheduler::slab_backing_bytes();
+    #[cfg(all(feature = "job-recount", feature = "thread-hooks"))]
+    let retained = retained + with_objects(|arena, _| arena.queue_recount.registry_bytes());
     (super::counts(), heap - retained)
 }
 

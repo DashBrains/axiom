@@ -140,6 +140,8 @@ fn wait<W>(mut look: impl FnMut() -> Option<W>) -> W {
         crate::tests::serial_input::before_halt();
         #[cfg(feature = "test-smp-ipc")]
         crate::tests::smp_ipc::before_halt();
+        #[cfg(feature = "test-smp-files")]
+        crate::tests::smp_files::before_halt();
         arch::enable_interrupts_and_wait();
         arch::disable_interrupts();
         #[cfg(feature = "test-smp-ipc")]
@@ -213,7 +215,7 @@ pub(crate) fn kernel_wait(mut condition: impl FnMut() -> bool) -> bool {
 }
 
 /// Gives user threads and independent kernel work a turn without entering
-/// the executor or trying to take a disk turn on this stack.
+/// the executor.
 pub(crate) fn work_while_waiting() {
     synchronization::assert_no_lock("cooperative wait of the kernel thread");
     debug_assert!(super::is_kernel_thread() && arch::interrupts_enabled());
@@ -229,13 +231,17 @@ pub(crate) fn work_while_waiting() {
 /// Waits for handover. On an idle CPU a tick opens another turn of work.
 pub(crate) fn kernel_wait_for_disk(place: ThreadPlace) {
     synchronization::assert_no_lock("the kernel thread waits for the disk");
+    reaper::assert_can_wait_for_disk();
     let owns = || crate::filesystem::turn::owns_disk(place);
     while !owns() {
         work_while_waiting();
         arch::disable_interrupts();
         let started = super::clock::ticks();
         let next = wait(|| {
-            if owns() || super::clock::ticks() != started {
+            if owns()
+                || crate::filesystem::turn::reaper_granted()
+                || super::clock::ticks() != started
+            {
                 Some(None)
             } else {
                 switch::choose(Leave::Ready).map(Some)

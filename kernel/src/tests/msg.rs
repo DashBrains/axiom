@@ -163,10 +163,11 @@ fn quad(bytes: &[u8], offset: usize) -> u64 {
 }
 
 pub(super) fn resources() -> (Counts, usize) {
-    (
-        counts(),
-        crate::memory::stats().expect("heap usage").heap_used,
-    )
+    let heap = crate::memory::stats().expect("heap usage").heap_used;
+    // The recount's own registry grows with the queues and is kept.
+    #[cfg(feature = "job-recount")]
+    let heap = heap - crate::objects::with_objects(|arena, _| arena.queue_recount.registry_bytes());
+    (counts(), heap)
 }
 
 #[cfg(any(
