@@ -71,6 +71,47 @@ The instruction goal passed. The six holds exceed the five-hold goal.
 Default-debug stack headroom was 1,752 bytes for `msg-call` and
 1,128 bytes for `delegate-spawn`.
 
+## M45 step 10a, part 2c-2. 1,024 thread slots, bounded drains, and large tests
+
+Complete. The scheduler directory now supports 1,024 user thread slots across
+64 nonmoving 16-slot slabs while programs remain capped at 32 live threads by
+the fixed kernel stack pool (`KERNEL_STACK_SLOTS`, `StackMask`, and
+`process/stack_room.rs`) until dynamic kernel stacks land. Every 1,024-thread
+hold stays below 250,000 instructions in release one-vCPU instruction counts:
+`promote_ready_waiters` caps promotions to 64 per hold and resumes on the next
+switch without a new signal or tick, `WaitList::wake_all_many` deduplicates
+multi-list drains with a 128-byte slot bitmap, `filesystem::turn::Waiters::hand_over`
+batches marked waiters in groups of 16, and `wait_set::add` releases `Pair`
+before waking `WaitSet::waiters` under `OBJECTS`. No new dependency is added.
+
+- `kernel/src/scheduler/{mod,wait_list}.rs`: 1,024 slots (`MAX_SLABS = 64`),
+  64-waiter `PROMOTE_LIMIT`, linear `drain_batches`/`pop_front`, fast-path
+  `wake_exact`, and `WaitList::wake_all_many`.
+- `kernel/src/ipc/{mod,pair}.rs`, `kernel/src/objects/{address_space,mod,wait_set}.rs`,
+  `kernel/src/filesystem/turn.rs`: `HOLD_MASK` const asserts tied to
+  `KERNEL_STACK_SLOTS`, deduplicated multi-list drains, batched disk-turn
+  handover for marked waiters, and `DeferredWake` dropping `Pair` before
+  `wait::wake` in `wait_set::add`.
+- `kernel/src/process/{mod,usermode}.rs`, `kernel/src/tests/smp_ipc/multi.rs`,
+  `tools/test-serial.sh`: test-owned heap kernel stacks (`TestStackPool`) for
+  40 waiters on four CPUs, 272 ring-3 threads across more than 16 slabs, 80
+  expired timed waiters above `PROMOTE_LIMIT`, and 1,025th-slot refusal with
+  full return.
+- `docs/adr/0062-several-cpus.md`, `docs/invariants.md`: updated 1,024-slot
+  directory, 1,024-waiter hold numbers, and `wait_set::add` pair release.
+
+Verification (QEMU TCG, `AXIOM_NET_PORT=50471 CARGO_INCREMENTAL=0`):
+`tools/ci.sh checks` passed; `tools/test-serial.sh` passed all 23 cases in
+default debug and all 23 cases in `--release`. Release one-vCPU `-icount`
+measured 18,707 instructions for echo (`message-round-trip-1`, -1.19% vs base
+18,932) and 7,013 for private futex switch (`switch-1`). Both deliberate
+mistakes (leaving a `WaitLink` at thread end; skipping generation comparison on
+wake) failed deterministically and were reverted.
+
+Known limitations: programs remain capped at 32 live threads by the fixed
+ring-0 kernel stack pool until dynamic kernel stacks land. Next: M45 step 10b
+(not started).
+
 ## M44 object locks, step 6e. Active call record ownership
 
 Complete for the ownership change. The process owns each active call's

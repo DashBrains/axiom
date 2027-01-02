@@ -21,7 +21,6 @@ use object_arena::ObjectId;
 use crate::arch::user::{self, UserEntry};
 use crate::arch::{InterruptSource, PortRanges, SaveArea, SourceSet};
 use crate::memory::heap;
-use crate::process::usermode;
 use crate::synchronization::{self, Lock, LockName};
 use crate::{arch, console, objects};
 
@@ -54,13 +53,14 @@ pub(crate) use idle::{kernel_wait_for_disk, work_while_waiting};
 pub(crate) use wait_list::{WaitLink, WaitList};
 
 pub(crate) const SLAB_THREADS: usize = 16;
-pub(crate) const USER_THREADS: usize = usermode::KERNEL_STACK_SLOTS;
+pub(crate) const USER_THREADS: usize = 1024;
 const MAX_SLABS: usize = USER_THREADS / SLAB_THREADS;
 const KERNEL_THREAD: usize = USER_THREADS;
 const _: () = assert!(USER_THREADS.is_multiple_of(SLAB_THREADS) && MAX_SLABS <= u64::BITS as usize);
 const _: () = assert!(SLAB_THREADS <= u16::BITS as usize);
 
 const NONE_NODE: u16 = u16::MAX;
+const PROMOTE_LIMIT: usize = 64;
 
 /// Why a thread is blocked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,15 +460,26 @@ impl Scheduler {
     /// Safe because `&mut self` proves `SCHEDULER` is held exclusively.
     #[inline(always)]
     pub(super) fn inner_mut(&mut self, index: usize) -> Option<&mut SlotInner> {
-        let slot = slot_ref(index)?;
-        // SAFETY: `&mut Scheduler` holds `SCHEDULER` exclusively; no other code touches `inner`.
+        let slab_ptr = SLABS.get(index >> 4)?.load(Ordering::Relaxed);
+        if slab_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `SCHEDULER` is held exclusively, so published slabs are visible and
+        // no other code touches `inner`.
+        let slot = unsafe { (&*slab_ptr).get(index & (SLAB_THREADS - 1))? };
+        // SAFETY: `&mut self` holds `SCHEDULER` exclusively.
         Some(unsafe { &mut *slot.inner.get() })
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn inner(&self, index: usize) -> Option<&SlotInner> {
-        let slot = slot_ref(index)?;
-        // SAFETY: `&Scheduler` holds `SCHEDULER`; no mutable reference to `inner` exists.
+        let slab_ptr = SLABS.get(index >> 4)?.load(Ordering::Relaxed);
+        if slab_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `SCHEDULER` is held, so published slabs are visible and immutable here.
+        let slot = unsafe { (&*slab_ptr).get(index & (SLAB_THREADS - 1))? };
+        // SAFETY: `&self` holds `SCHEDULER`; no mutable reference to `inner` exists.
         Some(unsafe { &*slot.inner.get() })
     }
 
@@ -579,7 +590,13 @@ impl Scheduler {
 
     /// A waiter whose deadline has passed stays in its queue only while a CPU still
     /// leaves it. `switch::finish` promotes that one, so its deadline asks for no walk.
+    ///
+    /// Caps promotions per hold to [`PROMOTE_LIMIT`] so a switch stays well under the
+    /// hold limit even with 1,024 ready waiters; when capped, the seen epoch / earliest
+    /// deadline stays unadvanced so the next switch resumes without a new signal or tick.
     pub(super) fn promote_ready_waiters(&mut self) {
+        let mut promoted = 0;
+
         if !self.polled.is_empty() {
             let epoch = POLLED_EPOCH.load(Ordering::Acquire);
             let now = clock::ticks();
@@ -588,7 +605,7 @@ impl Scheduler {
                 POLLED_WALKS.fetch_add(1, Ordering::Relaxed);
                 let mut next_earliest = u64::MAX;
                 let mut cursor = self.polled.head;
-                while cursor != NONE_NODE {
+                while cursor != NONE_NODE && promoted < PROMOTE_LIMIT {
                     let next = self.queue_link(cursor).next;
                     let index = usize::from(cursor);
                     let (ready, deadline) = match self.inner(index) {
@@ -606,6 +623,7 @@ impl Scheduler {
                     };
                     if ready {
                         self.push_back(QueueKind::Runnable, cursor);
+                        promoted += 1;
                     } else if deadline > now && deadline < next_earliest {
                         next_earliest = deadline;
                     }
@@ -613,17 +631,21 @@ impl Scheduler {
                 }
                 #[cfg(feature = "test-smp-ipc")]
                 crate::tests::smp_ipc::on_polled_walk();
-                self.polled_seen_epoch = epoch;
-                self.polled_earliest_deadline = next_earliest;
+                if cursor == NONE_NODE {
+                    self.polled_seen_epoch = epoch;
+                    self.polled_earliest_deadline = next_earliest;
+                } else if now >= self.polled_earliest_deadline {
+                    self.polled_earliest_deadline = now;
+                }
             }
         }
 
-        if !self.timed.is_empty() {
+        if !self.timed.is_empty() && promoted < PROMOTE_LIMIT {
             let now = clock::ticks();
             if now >= self.earliest_deadline {
                 let mut next_earliest = u64::MAX;
                 let mut cursor = self.timed.head;
-                while cursor != NONE_NODE {
+                while cursor != NONE_NODE && promoted < PROMOTE_LIMIT {
                     let next = self.queue_link(cursor).next;
                     let index = usize::from(cursor);
                     let (ready, deadline) = match self.inner(index) {
@@ -641,12 +663,17 @@ impl Scheduler {
                     };
                     if ready {
                         self.push_back(QueueKind::Runnable, cursor);
+                        promoted += 1;
                     } else if deadline > now && deadline < next_earliest {
                         next_earliest = deadline;
                     }
                     cursor = next;
                 }
-                self.earliest_deadline = next_earliest;
+                self.earliest_deadline = if cursor == NONE_NODE {
+                    next_earliest
+                } else {
+                    now
+                };
             }
         }
     }
@@ -718,20 +745,48 @@ impl Scheduler {
             || HAS_STOPPED.load(Ordering::Relaxed)
     }
 
-    /// Whether `place` still named the thread in its slot.
-    fn wake_exact(&mut self, place: ThreadPlace) -> bool {
+    /// Whether `place` still named the thread in its slot, and whether it was
+    /// newly promoted onto `runnable` (needing an idle-CPU wake).
+    fn wake_exact(
+        &mut self,
+        place: ThreadPlace,
+        before_wake: &mut impl FnMut(&mut SlotInner),
+    ) -> (bool, bool) {
         let index = place.index();
         let Some(inner) = self.inner_for_place_mut(place) else {
-            return false;
+            return (false, false);
         };
+        before_wake(inner);
         inner.is_woken = true;
-        let promote = matches!(inner.state, ThreadState::Blocked(_))
-            && inner.can_run()
-            && self.claims.holder_at_index(index).is_none();
-        if promote {
-            self.push_back(QueueKind::Runnable, Self::node_of(place));
+        let prev_kind = inner.queue.kind;
+        if prev_kind == QueueKind::Runnable {
+            return (true, false);
         }
-        true
+        let blocked = matches!(inner.state, ThreadState::Blocked(_));
+        let ready = blocked && inner.can_run();
+        if !ready || self.claims.holder_at_index(index).is_some() {
+            return (true, true);
+        }
+        let node = Self::node_of(place);
+        if prev_kind == QueueKind::None {
+            let tail = self.runnable.tail;
+            if tail != NONE_NODE {
+                self.queue_link_mut(tail).next = node;
+            } else {
+                self.runnable.head = node;
+            }
+            self.runnable.tail = node;
+            if let Some(inner) = self.inner_mut(index) {
+                inner.queue = QueueLink {
+                    kind: QueueKind::Runnable,
+                    prev: tail,
+                    next: NONE_NODE,
+                };
+            }
+        } else {
+            self.push_back(QueueKind::Runnable, node);
+        }
+        (true, true)
     }
 
     #[inline(always)]
@@ -1204,7 +1259,7 @@ pub(crate) fn state(slot: usize) -> ThreadState {
         .map_or(ThreadState::Free, |inner| inner.state)
 }
 
-#[cfg(feature = "job-recount")]
+#[cfg(any(feature = "job-recount", feature = "test-smp-ipc"))]
 pub(crate) fn installed_slabs() -> usize {
     SCHEDULER.lock().installed_slabs
 }
@@ -1214,12 +1269,12 @@ pub(crate) fn slab_backing_bytes() -> usize {
     SCHEDULER.lock().installed_slabs * Slab::BYTES
 }
 
-#[cfg(feature = "job-recount")]
+#[cfg(any(feature = "job-recount", feature = "test-smp-ipc"))]
 pub(crate) fn allocated_slots() -> usize {
     SCHEDULER.lock().allocated_slots
 }
 
-#[cfg(feature = "job-recount")]
+#[cfg(any(feature = "job-recount", feature = "test-smp-ipc"))]
 pub(crate) fn vacant_slots() -> usize {
     let scheduler = SCHEDULER.lock();
     let total = scheduler.installed_slabs * SLAB_THREADS;
@@ -1529,11 +1584,11 @@ fn wake_places_with(places: &[ThreadPlace], mut before_wake: impl FnMut(&mut Slo
         if !place.is_user() {
             continue;
         }
-        if let Some(entry) = scheduler.inner_for_place_mut(place) {
-            before_wake(entry);
-        }
-        if scheduler.wake_exact(place) {
+        let (matched, promoted) = scheduler.wake_exact(place, &mut before_wake);
+        if matched {
             woken += 1;
+        }
+        if promoted {
             #[cfg(feature = "smp-user-hooks")]
             if let Some(cpu) = scheduler
                 .inner(place.index())

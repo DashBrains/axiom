@@ -1692,7 +1692,9 @@ pub(crate) fn start_thread(
         crate::tests::linux_probe::before_foreign_start(place.index());
     }
     #[cfg(feature = "qemu-test")]
-    stack_room::arm_user_stack(stack_slot);
+    if stack_slot < usermode::KERNEL_STACK_SLOTS {
+        stack_room::arm_user_stack(stack_slot);
+    }
     let started = scheduler::start(NewThread {
         place,
         stack_top: usermode::kernel_stack_top(stack_slot),
@@ -1704,7 +1706,9 @@ pub(crate) fn start_thread(
     });
     if let Err(error) = started {
         #[cfg(feature = "qemu-test")]
-        stack_room::disarm_user_stack(stack_slot);
+        if stack_slot < usermode::KERNEL_STACK_SLOTS {
+            stack_room::disarm_user_stack(stack_slot);
+        }
         drop_reference(arena, process);
         return Err(error);
     }

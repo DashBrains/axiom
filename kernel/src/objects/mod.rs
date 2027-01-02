@@ -1489,11 +1489,7 @@ fn release_object(arena: &mut ObjectArena, id: ObjectId, queue: Option<DetachedQ
 /// leaves the arena and its storage is freed.
 fn drain_wait_lists(object: &mut Object) {
     match object {
-        Object::AddressSpace(space) => {
-            let mut state = space.lock();
-            state.waiters().wake_all();
-            state.word_waiters_mut().wake_all();
-        }
+        Object::AddressSpace(space) => space.lock().wake_all_waiters(),
         Object::Memory(memory) => memory.word_waiters.wake_all(),
         Object::Process(process) => {
             let [process] = process.as_mut();
@@ -1501,12 +1497,10 @@ fn drain_wait_lists(object: &mut Object) {
         }
         Object::Thread(thread) => {
             let [thread] = thread.as_mut();
-            thread.waiters.wake_all();
-            thread.fault_waiters.wake_all();
+            WaitList::wake_all_many(&mut [&mut thread.waiters, &mut thread.fault_waiters]);
         }
         Object::FaultPort(port) => {
-            port.readable.wake_all();
-            port.closed.wake_all();
+            WaitList::wake_all_many(&mut [&mut port.readable, &mut port.closed]);
         }
         Object::Device(device) => device.waiters.wake_all(),
         Object::Interrupt(interrupt) => interrupt.waiters.wake_all(),

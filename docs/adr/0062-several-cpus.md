@@ -128,7 +128,11 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | The end of a process | First 15 threads that never started. Then 256 handles, without a walk. Then in each hold 64 entries of a set, or one end with 128 entries. The same for a process that never had a live thread. | 41,000 | 570,000 |
 | A `close` or another call on one handle | A set or a process that goes onto the list of the reaper, or one end with its entries | 64,000 | 510,000 |
 | An `open` with create | The longest hold in a RAM file create, including reservation and publication of the slots | 4,214 | 44,009 |
-| A hold that changes a file turn | One turn queue, with a place per scheduler slot | 718 in `smp-files` | Not counted |
+| A hold that changes a file turn | One turn queue, with a place per scheduler slot; marked waiters are batched in groups of 16 | 314 unmarked; 203,625 with 1,024 marked waiters | Not counted |
+| A `WaitList` drain at 1,024 waiters | One list (`wake_all`), or up to five lists with per-slot wake deduplication (`wake_all_many`) | 140,136 for one list; 201,372 for channel `mark_closed` across two lists (2,046 links, max per thread) and 247,422 across three lists (3,069 links); 201,366 for a closed fault port (2,046 links) | Not counted |
+| A bounded word wake or mapping end at 1,024 waiters | At most 64 nodes per hold under `OBJECTS` | 19,734 private wake; 28,704 shared wake; 24,539 mapping end | Not counted |
+| `promote_ready_waiters` under `SCHEDULER` at 1,024 waiters | Capped at 64 promotions per hold; scans up to 1,024 non-ready waiters | 15,224 timed expired / 77,803 scan; 16,384 polled ready / 96,224 scan | Not counted |
+| `process::end` and `set_ports` with 1,024 slots installed | 16 live threads of one process | 3,953 for `process::end` (137,188 to wake 1,000 settled waiters); 838 for `set_ports` | Not counted |
 | The taking of a device, under `PCI` | A few registers, and the object of the device | 46,000 | 510,000 |
 | `device_start`, under `PCI` and `OBJECTS` | One read of the device for each entry of its MSI-X table, up to 2,048. The program does not choose the number, but whoever assigns the device chooses the device. | 1,300 for 12 entries, 35,900 for 2,048. A read of a device takes longer than its instruction, so the time counts here, [see below](#device_start-before-a-second-cpu). | Not counted |
 | `device_pin`: the checks, one reference, and the copy of the addresses to the program | 512 pages, so 4 KiB of addresses | 17,000 | 377,000 |
@@ -428,13 +432,16 @@ looks at everything. If a nudge is lost, the target looks at its own next tick, 
 ## Scheduling
 
 **Shared slabs and queues for all CPUs.** User slots live in nonmoving 16-slot heap slabs behind one
-scheduler lock, starting with one boot slab and growing up to the current 32-slot cap. Every slot
+scheduler lock, starting with one boot slab and growing up to 64 slabs (1,024 slots). Programs remain
+capped at 32 live threads by the fixed ring-0 kernel stack pool until dynamic kernel stacks land. Every slot
 carries a generational `ThreadPlace` (`u64`: 16-bit index and 48-bit generation starting at 1). Slots
 never retire; at 10,000 thread starts per second on one slot, exhaustion takes 892 years. Per-CPU
 claims in `cpu-state` hold active and leaving `ThreadPlace` values and require an exact generation
 match on lookup and release. Four intrusive queues (`runnable`, `timed`, `polled`, `stopped`) replace
-table scans: newly ready and yielding threads append to `runnable`, and `choose` promotes ready
-polled waiters and expired timed waiters before popping the head of `runnable`. Every thread ahead of
+table scans: newly ready and yielding threads append to `runnable`, and `choose` promotes up to 64
+ready polled waiters and expired timed waiters per hold before popping the head of `runnable`. When a
+hold hits that 64-waiter cap, the seen epoch and earliest deadline stay unadvanced so the next switch
+promotes the rest without a new signal or tick. Every thread ahead of
 a ready thread runs at most one tick before moving behind it, so no runnable thread starves. The
 kernel thread stays outside `runnable` and runs on the boot CPU whenever `runnable` is empty, a tick
 has elapsed since it left, a stopped thread awaits reaping, or the boot CPU has run as many user turns
@@ -455,9 +462,15 @@ backed by `MAX_WAIT` prepaid `WaitLink` nodes inside each `ThreadSlot`. Each lin
 strictly by the lock owning the list it is in (never `SCHEDULER`). A thread assigns each
 registration a distinct link slot and withdraws it under the owner's lock before reusing the slot or
 stopping; destroyed objects drain their lists under their own lock before freeing storage. `wake_all`
-and word wakes unlink and wake in fixed 16-place batches (128 bytes on the stack in uninlined frames)
-and compare exact `ThreadPlace` generations. Shared word wakes walk the memory object's FIFO list
-under `OBJECTS`, taking each matched waiter's `Space` lock one at a time to unlink its space link.
+and `wake_all_many` unlink and wake in fixed 16-place batches (128 bytes on the stack in uninlined
+frames) and compare exact `ThreadPlace` generations; `wake_all_many` uses a 128-byte slot bitmap so
+multi-list drains (`mark_closed`, closed fault ports, address spaces, and thread teardown) wake each
+thread at most once. Because every 1,024-waiter drain stays below 250,000 instructions in release
+one-vCPU instruction counts (140,136 for one list; 201,372 for channel `mark_closed` across two lists
+and 201,366 for a closed fault port), these drains stay in one hold. `wait_set::add` releases `Pair`
+before waking `WaitSet::waiters` while keeping `OBJECTS` held. Shared word wakes walk the memory
+object's FIFO list under `OBJECTS`, taking each matched waiter's `Space` lock one at a time to unlink
+its space link.
 
 | Topic | Rule |
 | --- | --- |

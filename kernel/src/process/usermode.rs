@@ -121,6 +121,10 @@ pub(super) fn kernel_stack_base(slot: usize) -> u64 {
 
 /// Top of the kernel stack in `slot`.
 pub(crate) fn kernel_stack_top(slot: usize) -> u64 {
+    #[cfg(feature = "test-smp-ipc")]
+    if slot >= test_stacks::BASE {
+        return test_stacks::top(slot);
+    }
     KERNEL_STACK_BASE
         + slot as u64 * KERNEL_STACK_STRIDE
         + (KERNEL_STACK_PAGES + 1) * user::PAGE_SIZE
@@ -142,13 +146,26 @@ pub(crate) fn idle_stack_top(cpu: CpuIndex) -> u64 {
 /// Reserves a kernel stack slot for a new thread.
 pub(crate) fn allocate_kernel_stack() -> Result<usize, AxiomError> {
     let mut used = KERNEL_STACKS_USED.lock();
-    let slot = used.first_missing().ok_or(AxiomError::OutOfMemory)?;
-    used.insert(slot);
-    Ok(slot)
+    if let Some(slot) = used.first_missing() {
+        used.insert(slot);
+        return Ok(slot);
+    }
+    drop(used);
+    #[cfg(feature = "test-smp-ipc")]
+    {
+        test_stacks::allocate()
+    }
+    #[cfg(not(feature = "test-smp-ipc"))]
+    Err(AxiomError::OutOfMemory)
 }
 
 /// Returns a kernel stack slot. No thread runs on the stack.
 pub(crate) fn free_kernel_stack(slot: usize) {
+    #[cfg(feature = "test-smp-ipc")]
+    if slot >= test_stacks::BASE {
+        test_stacks::free(slot);
+        return;
+    }
     #[cfg(feature = "qemu-test")]
     super::stack_room::scan_user_stack(slot);
     KERNEL_STACKS_USED.lock().remove(slot);
@@ -158,6 +175,102 @@ pub(crate) fn free_kernel_stack(slot: usize) {
 #[cfg(feature = "qemu-test")]
 pub(crate) fn kernel_stacks_in_use() -> u32 {
     KERNEL_STACKS_USED.lock().len()
+}
+
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) use test_stacks::TestStackPool;
+
+#[cfg(feature = "test-smp-ipc")]
+mod test_stacks {
+    use alloc::{boxed::Box, vec::Vec};
+    use core::mem::MaybeUninit;
+
+    use abi::AxiomError;
+    use cpu_state::MAX_CPUS;
+
+    use super::{KERNEL_STACK_BYTES, KERNEL_STACK_SLOTS};
+    use crate::memory::heap;
+    use crate::synchronization::{Lock, LockName};
+
+    pub(super) const BASE: usize = KERNEL_STACK_SLOTS + MAX_CPUS;
+
+    #[repr(align(16))]
+    struct StackBuf {
+        _bytes: [u8; KERNEL_STACK_BYTES],
+    }
+
+    static POOL: Lock<Vec<(u64, bool)>> = Lock::new(LockName::KernelStacks, Vec::new());
+
+    /// Test-owned heap kernel stacks extending the fixed 32-stack boot pool
+    /// while a large-thread test runs.
+    pub(crate) struct TestStackPool {
+        _backing: Vec<Box<MaybeUninit<StackBuf>>>,
+    }
+
+    impl TestStackPool {
+        pub(crate) fn new(count: usize) -> Self {
+            let mut backing = Vec::with_capacity(count);
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                let buf: Box<MaybeUninit<StackBuf>> =
+                    heap::provision(KERNEL_STACK_BYTES, Box::try_new_uninit)
+                        .unwrap_or_else(|_| panic!("provision test kernel stack"));
+                entries.push((buf.as_ptr() as u64 + KERNEL_STACK_BYTES as u64, false));
+                backing.push(buf);
+            }
+            // Leave headroom in the heap for infallible test Vec allocations.
+            let spare: Box<MaybeUninit<[u8; 64 * 1024]>> =
+                heap::provision(64 * 1024, Box::try_new_uninit)
+                    .unwrap_or_else(|_| panic!("provision test heap headroom"));
+            drop(spare);
+            let mut pool = POOL.lock();
+            assert!(pool.is_empty(), "nested TestStackPool");
+            *pool = entries;
+            Self { _backing: backing }
+        }
+    }
+
+    impl Drop for TestStackPool {
+        fn drop(&mut self) {
+            let entries = {
+                let mut pool = POOL.lock();
+                assert!(
+                    pool.iter().all(|&(_, in_use)| !in_use),
+                    "test kernel stack leaked"
+                );
+                core::mem::take(&mut *pool)
+            };
+            drop(entries);
+        }
+    }
+
+    pub(super) fn allocate() -> Result<usize, AxiomError> {
+        let mut pool = POOL.lock();
+        let index = pool
+            .iter()
+            .position(|&(_, in_use)| !in_use)
+            .ok_or(AxiomError::OutOfMemory)?;
+        if let Some((_, in_use)) = pool.get_mut(index) {
+            *in_use = true;
+        }
+        Ok(BASE + index)
+    }
+
+    pub(super) fn free(slot: usize) {
+        let mut pool = POOL.lock();
+        if let Some((_, in_use)) = pool.get_mut(slot - BASE) {
+            assert!(*in_use, "test kernel stack freed twice");
+            *in_use = false;
+        }
+    }
+
+    pub(super) fn top(slot: usize) -> u64 {
+        let index = slot - BASE;
+        POOL.lock()
+            .get(index)
+            .unwrap_or_else(|| panic!("test kernel stack {index} out of range"))
+            .0
+    }
 }
 
 /// Kernel stack slots that a test takes away from the threads, so that few are
