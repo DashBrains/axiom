@@ -1,5 +1,28 @@
 # Axiom status
 
+## M44 object locks, step 6i. Private word waits under Space
+
+Complete. Space owns private compare, registration and wake selection.
+The scheduler slot stores the pending address and outcome. Mapping changes
+drain private and shared waiters in separate bounded holds.
+Process end marks each thread, which withdraws its private registration
+before stopping. W1, ADR 0061 and ADR 0071 record the ownership.
+
+Debug `tools/test-serial.sh` passed 13 boots with `AXIOM_NET_PORT=50331
+CARGO_INCREMENTAL=0`. The cases were `futex threads thread-program smp-ipc
+limits stop linux-applets`. After correcting the mixed-drain fixture,
+`futex` passed its one- and four-vCPU boots. An `AXIOM_CPUS=1` run also
+passed `threads thread-program limits linux-applets`.
+
+Clippy passed for the kernel with default features and with `test-futex`.
+The private stop fixture caught an omitted wake pass-on. A scratch fixture
+caught a stale cursor when a process ended during mapping withdrawal.
+
+On one release TCG vCPU, the private two-handoff turnaround fell from
+7,039 to 5,255 guest instructions and from 30 to 18 tickets across
+OBJECTS, Process, Space and Scheduler. The shared turnaround measured
+9,233 then 9,227 instructions and 38 tickets in both builds.
+
 ## M45 step 10b, piece 4. 1,024 user threads, O(1) call cleanup, and IPC counters
 
 Complete. Published `CallerIdentity::member_index` (`scheduler/identity.rs`,

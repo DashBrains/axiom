@@ -12,10 +12,11 @@ use object_arena::ObjectId;
 
 use super::memory::refused;
 use super::user_memory::{Read, Stop, UserBuffer, UserMemory, complete, complete_before};
+use crate::objects::address_space::SpaceState;
 use crate::objects::wait::{CallError, NEVER};
-use crate::objects::word::{self, Key, WordEnd};
-use crate::objects::{Object, ObjectArena, arena_error, with_objects};
-use crate::scheduler::{Block, clock};
+use crate::objects::word::{self, Key, WakeWalk, WordEnd};
+use crate::objects::{ObjectArena, arena_error};
+use crate::scheduler::{self, Block, RunningClaim, clock};
 
 /// Who can meet at a word.
 #[derive(Clone, Copy)]
@@ -52,8 +53,7 @@ impl Word {
         Ok(Self { address, scope })
     }
 
-    /// The key for a program that needs `access` to the word. A private key needs
-    /// no look at the mapping.
+    /// The shared key for a program that needs `access` to the word.
     ///
     /// # Errors
     ///
@@ -65,11 +65,6 @@ impl Word {
         (memory, access): (&UserMemory<'_>, Permissions),
     ) -> Result<Key, Stop> {
         let address = self.address;
-        if matches!(self.scope, Scope::Private) {
-            let space = memory.space();
-            return Ok(Key::Private { space, address });
-        }
-
         let state = memory.state_in(arena)?;
         state.check_live()?;
         let region = state
@@ -115,6 +110,15 @@ pub(super) fn wait(
     let expected = u32::try_from(expected).map_err(|_| AxiomError::InvalidArgument)?;
     let buffer = UserBuffer::<Read>::new(address, WORD_BYTES)?;
     let deadline = tick_of_deadline(deadline);
+    if matches!(word.scope, Scope::Private) {
+        return PrivateWait {
+            buffer,
+            address,
+            expected,
+            deadline,
+        }
+        .wait(caller);
+    }
 
     complete_before(caller, deadline, |round| {
         match round.wait.word_end() {
@@ -135,6 +139,161 @@ pub(super) fn wait(
         round.wait.register_word(round.arena, place);
         Err(Stop::Event(Block::Word { deadline }))
     })
+}
+
+struct PrivateWait {
+    buffer: UserBuffer<Read>,
+    address: u64,
+    expected: u32,
+    deadline: u64,
+}
+
+impl PrivateWait {
+    fn arm(&self, memory: &UserMemory<'_>, space: &mut SpaceState) -> Result<Option<u64>, Stop> {
+        if memory.load_locked_word(space, &self.buffer)? != self.expected {
+            return Ok(Some(CHANGED));
+        }
+        if self.deadline != NEVER && clock::ticks() >= self.deadline {
+            return Err(AxiomError::TimedOut.into());
+        }
+        scheduler::clear_wake_only();
+        space
+            .private_words()
+            .register(scheduler::current_place(), self.address);
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn wait(self, caller: ObjectId) -> Result<u64, CallError> {
+        loop {
+            let step = {
+                let claim = RunningClaim::current();
+                let running = claim.matching(caller).ok_or(AxiomError::Busy)?;
+                let state = running.process.lock();
+                let mut space = running.space.lock();
+                let end = space.private_words().take(scheduler::current_place());
+                if scheduler::is_marked() {
+                    drop((space, state));
+                    drop(claim);
+                    if end == Some(WordEnd::Chosen) {
+                        private_wake(caller, (self.address, 1), WakeKind::PassOn)?;
+                    }
+                    return Err(CallError::Ended);
+                }
+                if state.ended {
+                    // End can close admission before it publishes the thread marks.
+                    drop((space, state));
+                    drop(claim);
+                    return complete_before(caller, self.deadline, |_| {
+                        Err(AxiomError::NotFound.into())
+                    });
+                }
+                match end {
+                    Some(WordEnd::Chosen) => return Ok(WOKEN),
+                    Some(WordEnd::Unmapped) => return Err(AxiomError::InvalidArgument.into()),
+                    None => {}
+                }
+                self.arm(
+                    &UserMemory::new(
+                        running.identity.space,
+                        Some(running.space),
+                        (self.deadline, None),
+                    ),
+                    &mut space,
+                )
+            };
+            let result = match step {
+                Ok(result) => {
+                    #[cfg(feature = "user-page-hooks")]
+                    crate::tests::hooks::after_round();
+                    result
+                }
+                Err(Stop::Failed(error)) => return Err(error.into()),
+                Err(Stop::AbsentPage(_) | Stop::ChangingRange(_)) => {
+                    complete_before(caller, self.deadline, |round| {
+                        let mut space = round.memory.state_in(round.arena)?;
+                        self.arm(&round.memory, &mut space)
+                    })?
+                }
+                Err(Stop::Event(_)) => panic!("word arm returned another event"),
+            };
+            if let Some(result) = result {
+                return Ok(result);
+            }
+            scheduler::park(Block::Word {
+                deadline: self.deadline,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WakeKind {
+    Call,
+    PassOn,
+}
+
+#[inline(never)]
+fn private_wake(
+    caller: ObjectId,
+    (address, count): (u64, u32),
+    kind: WakeKind,
+) -> Result<u64, CallError> {
+    #[cfg(feature = "test-futex")]
+    let synthetic = if scheduler::running_caller().is_none_or(|identity| identity.process != caller)
+    {
+        Some(crate::objects::with_objects(|arena, _| {
+            let id = super::caller_identity(arena, caller)?.space;
+            let crate::objects::Object::AddressSpace(space) = arena.get(id).map_err(arena_error)?
+            else {
+                return Err(AxiomError::WrongKind);
+            };
+            Ok((id, space.control()))
+        })?)
+    } else {
+        None
+    };
+    let mut pending = None;
+    loop {
+        {
+            let claim = RunningClaim::current();
+            #[cfg(feature = "test-futex")]
+            let borrowed = synthetic.as_ref().map(|(id, space)| (*id, &**space));
+            #[cfg(not(feature = "test-futex"))]
+            let borrowed = None;
+            let (id, control) = borrowed
+                .or_else(|| {
+                    claim
+                        .matching(caller)
+                        .map(|running| (running.identity.space, running.space))
+                })
+                .ok_or(AxiomError::Busy)?;
+            let mut space = control.lock();
+            let first = pending.is_none();
+            let wake = pending
+                .get_or_insert_with(|| WakeWalk::new(Key::Private { space: id, address }, count));
+            if !first && kind == WakeKind::Call && scheduler::is_marked() {
+                space.private_words().cancel_wake(wake);
+                return Err(CallError::Ended);
+            }
+            if let Err(error) = space.check_live() {
+                space.private_words().cancel_wake(wake);
+                return if first && kind == WakeKind::Call {
+                    Err(error.into())
+                } else {
+                    Ok(wake.woken.into())
+                };
+            }
+            if first && kind == WakeKind::Call {
+                space.byte_range_end(address, WORD_BYTES)?;
+            }
+            if !space.private_words().wake_step(wake) {
+                return Ok(wake.woken.into());
+            }
+        }
+        #[cfg(feature = "test-futex")]
+        crate::tests::futex::between_word_wake_parts();
+    }
 }
 
 /// `atomic_wake(address, count, flags)`. The word itself is not looked at, so its
@@ -160,31 +319,17 @@ pub(super) fn wake(
         .ok_or(AxiomError::InvalidArgument)?;
 
     if matches!(word.scope, Scope::Private) {
-        let (walk, more) = with_objects(|arena, _| {
-            let space = super::caller_identity(arena, caller)?.space;
-            let Object::AddressSpace(owner) = arena.get(space).map_err(arena_error)? else {
-                return Err(AxiomError::WrongKind);
-            };
-            let owner = owner.control();
-            let mut state = owner.lock();
-            state.check_live()?;
-            state.byte_range_end(address, WORD_BYTES)?;
-            let mut walk = word::WakeWalk::new(Key::Private { space, address }, count);
-            let more = word::wake_step(arena, &mut walk, Some(state.word_waiters_mut()));
-            Ok((walk, more))
-        })?;
-        let woken = if more {
-            word::finish_wake(walk)?
-        } else {
-            walk.woken
-        };
-        return Ok(woken.into());
+        return private_wake(caller, (address, count), WakeKind::Call);
     }
+    shared_wake(caller, word, count)
+}
 
+#[inline(never)]
+fn shared_wake(caller: ObjectId, word: Word, count: u32) -> Result<u64, CallError> {
     let (walk, more) = complete(caller, |round| {
         let key = word.key(round.arena, (&round.memory, Permissions::WRITE))?;
-        let mut walk = word::WakeWalk::new(key, count);
-        let more = word::wake_step(round.arena, &mut walk, None);
+        let mut walk = WakeWalk::new(key, count);
+        let more = word::wake_step(round.arena, &mut walk);
         Ok((walk, more))
     })?;
     let woken = if more {

@@ -714,10 +714,48 @@ fn parts(c: &mut Checks) {
     let got = (resume_wake(&mut waker), outcomes(&mut w));
     c.check("shared wake ends when object drains between parts")
         .equals(got, (Ok(2), [WOKEN, WOKEN, INVALID, INVALID]));
+    drop((waker, w, pair));
+
+    let mut pair = Pair::new();
+    let mut mixed = [PRIVATE, PRIVATE, SHARED, SHARED]
+        .map(|flags| Waiter::parked(&mut pair.first, FIRST, flags));
+    assert_eq!(registrations(), 6);
+    let separate = core::cell::Cell::new(false);
+    // The other mapping keeps the memory object's shared links alive.
+    pair.first
+        .hooks()
+        .begin_unmap(FREE + WORDS, PAGE)
+        .complete(|| {
+            if registrations() == 4 {
+                separate.set(true);
+            }
+        })
+        .expect("unmap a word with both kinds of waiter");
+    assert!(
+        separate.get(),
+        "private and shared drains must use separate holds"
+    );
+    assert_eq!(outcomes(&mut mixed), [INVALID; 4]);
 }
 
 /// Two programs wait for one word. The one that has waited longer has to stop.
 fn stops(c: &mut Checks) {
+    let mut client = program_with_words();
+    let chosen = Waiter::parked(&mut client, FREE, PRIVATE);
+    let mut next = Waiter::parked(&mut client, FREE, PRIVATE);
+    let mut last = Waiter::parked(&mut client, FREE, PRIVATE);
+    let woken = wake_now(&client, (FREE, 1, PRIVATE));
+    with_objects(|_, _| scheduler::mark(chosen.thread.slot, ThreadEnd::Exited(0)));
+    assert!(turns_until(|| super::hooks::has_stopped(
+        chosen.thread.slot
+    )));
+    c.check("a stopped private waiter passes its chosen wake to the next alone")
+        .equals(
+            (woken, next.result(), last.result()),
+            (Ok(1), WOKEN, TIMED_OUT),
+        );
+    drop((chosen, next, last, client));
+
     let waiting = || {
         let mut pair = Pair::new();
         let longer = Waiter::parked(&mut pair.first, FIRST, SHARED);

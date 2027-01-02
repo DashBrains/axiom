@@ -17,7 +17,7 @@ const KERNEL_CURSOR_LINK: u16 = u16::MAX - 2;
 const KERNEL_LINK: u16 = u16::MAX - 1;
 const NONE_LINK: u16 = u16::MAX;
 const _: () = assert!(MAX_WAIT <= (1 << LINK_SHIFT));
-const _: () = assert!((1024usize << LINK_SHIFT) < KERNEL_CURSOR_LINK as usize);
+const _: () = assert!((super::USER_THREADS << LINK_SHIFT) < KERNEL_CURSOR_LINK as usize);
 
 /// Prepaid intrusive link owned by one registration slot of a [`super::ThreadSlot`].
 /// A linked node with `place == ThreadPlace::NONE` is a multi-part walk marker
