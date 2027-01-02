@@ -623,7 +623,10 @@ that takes access away. A map needs it only when it is taken back.
    With no lock held, it closes its own port bitmap and makes a full fence before it
    looks at the other CPUs.
 3. For each other CPU it reads "loading" and **then** "has", both with acquire. It records
-   a CPU if either field is the target root.
+   a CPU if either field is the target root. Reclaiming kernel-stack leaves in the shared
+   kernel half uses `confirm_all` (`Confirmations::ask_all`), which selects every online
+   peer CPU with any non-zero `loading` or `has` root, flushes the local TLB first, and
+   runs only with no lock held and interrupts enabled (never inside the allocator).
 4. If the list has any CPUs, it takes the next number from the global counter with acquire
    and release, raises each listed CPU's **wanted** number, and sends a nudge.
 5. It spins with interrupts on until the **done** number of each of these CPUs has reached the new

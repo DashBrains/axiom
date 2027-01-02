@@ -1671,8 +1671,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
             expect_lines '^Axiom: CPUs: 4 entries, 4 up, 0 skipped$' 1
-            expect_lines '^smp: .* ok$' 11
-            expect_lines '^test smp: 11 checks passed$' 1
+            expect_lines '^smp: .* ok$' 12
+            expect_lines '^test smp: 12 checks passed$' 1
             ;;
         smp-files | smp-files-2)
             local checks=32
@@ -1901,7 +1901,8 @@ check_case() {
             expect_lines '^usermode: exited with 0$' 2
             expect_lines '^objects: 6/256 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 14 objects live$' 2
             local frames
-            frames="$(clean_log | grep -a -E '^memory: ' | grep -a -o -E '[0-9]+/[0-9]+ frames in use' | sort -u | wc -l | tr -d ' ' || true)"
+            # Spare stacks stay mapped for the next thread, so they are not a leak.
+            frames="$(clean_log | sed -n -E 's#^memory: .* ([0-9]+)/[0-9]+ frames in use .*, ([0-9]+) spare stack frames$#\1 \2#p' | awk '{ print $1 - $2 }' | sort -u | wc -l | tr -d ' ' || true)"
             if ((frames != 1)); then
                 fail_case "frames in use differ between the two mem reports"
             fi

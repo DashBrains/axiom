@@ -453,8 +453,10 @@ pub(crate) fn counts() -> Counts {
 
     let memory = crate::memory::stats().expect("memory stats");
     let objects = crate::objects::stats();
+    let cached_stack_frames = crate::process::usermode::spare_stack_count() as u64
+        * crate::process::usermode::KERNEL_STACK_PAGES;
     Counts {
-        frames_in_use: memory.frames_in_use,
+        frames_in_use: memory.frames_in_use - cached_stack_frames,
         promised_frames: memory.promised_frames,
         table_promised_frames: memory.table_promised_frames,
         object_frames: memory.object_frames,

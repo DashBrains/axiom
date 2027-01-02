@@ -162,6 +162,7 @@ fn has_reap_work() -> bool {
         || fault_port::has_work()
         || wait_set::has_work()
         || scheduler::has_stopped_thread()
+        || process::usermode::reclaim_ready()
 }
 
 // Only the boot kernel thread runs these loops. A step can wait for the disk
@@ -295,6 +296,10 @@ fn step(disk: Disk) -> bool {
     // Only the boot CPU's kernel thread advances the cursor.
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     const QUEUES: usize = 4;
+
+    if disk == Disk::Allowed && process::usermode::reclaim_ready() {
+        return process::usermode::reclaim_stack_batch() != 0;
+    }
 
     let first = NEXT.load(Ordering::Relaxed);
     for offset in 0..QUEUES {

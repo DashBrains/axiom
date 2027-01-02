@@ -40,7 +40,9 @@ use crate::memory::frame::FRAME_BYTES;
 use crate::memory::{Frame, FrameAllocator};
 use entries::{ENTRIES, Entry, PhysicalMemory, Slot, Table};
 pub(crate) use roots::switch_root;
-pub(crate) use roots::{Confirmation, answer as answer_confirmation, confirm, confirm_removal};
+pub(crate) use roots::{
+    Confirmation, answer as answer_confirmation, confirm, confirm_all, confirm_removal,
+};
 #[cfg(feature = "test-smp-unmap")]
 pub(crate) use roots::{active as active_root, can_use as is_published_on, is_published};
 #[cfg(feature = "test-smp-unmap")]
@@ -609,6 +611,19 @@ impl KernelPageTable {
         Ok(table)
     }
 
+    /// Prepares the parent tables and refuses a page that is mapped already.
+    pub(crate) fn prepare_unused_kernel_page(
+        &mut self,
+        virt: u64,
+        frames: &mut FrameAllocator,
+    ) -> Result<(), MapError> {
+        let table = self.prepare_kernel_data(virt, frames)?;
+        if !self.table(table).slot(virt, PAGE_SHIFT).load().is_unused() {
+            return Err(MapError::AlreadyMapped);
+        }
+        Ok(())
+    }
+
     /// Installs a run of leaves whose parent tables and frames were acquired
     /// in advance. The caller owns the entire virtual range exclusively.
     pub(crate) fn install_kernel_data(
@@ -634,6 +649,42 @@ impl KernelPageTable {
             fill_checked(leaf, Entry::new(physical, flags));
             virt += PAGE_SIZE;
         }
+    }
+
+    /// Clears `pages` present kernel data leaves starting at `start`, returning
+    /// their frames in `out`. Parent tables stay installed (P6); the caller must
+    /// run [`confirm_all`] before handing the frames back to the allocator.
+    pub(crate) fn unmap_kernel_data(
+        &mut self,
+        (start, pages): (u64, u64),
+        out: &mut [Option<Frame>],
+    ) -> usize {
+        let mut count = 0;
+        for page in 0..pages {
+            let virt = start + page * PAGE_SIZE;
+            let leaf = self
+                .slot(EntryName {
+                    address: UserAddress {
+                        root: self.kernel_root,
+                        virt,
+                    },
+                    shift: PAGE_SHIFT,
+                })
+                .unwrap_or_else(|| panic!("unmapped kernel stack page has no leaf table"));
+            let entry = leaf.take();
+            assert!(
+                entry.flags().contains(PageTableFlags::PRESENT),
+                "kernel stack page was not present"
+            );
+            // SAFETY: leaf PTE was just cleared from the sole shared kernel table;
+            // caller runs `confirm_all` before freeing the frame.
+            let frame = unsafe { Frame::reclaim(entry.address()) };
+            if let Some(dst) = out.get_mut(count) {
+                *dst = Some(frame);
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Counts present leaves in a prepared window aligned to a leaf table.

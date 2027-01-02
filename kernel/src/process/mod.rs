@@ -230,7 +230,7 @@ pub(crate) struct NewProcess<'a> {
 struct Partial {
     handles: Option<ProcessHandles>,
     space: Option<ObjectId>,
-    kernel_stack: Option<Staged<usize>>,
+    kernel_stack: Option<(usermode::AllocatedStack, objects::jobs::Reservation)>,
     scheduler_slot: Option<(ThreadPlace, objects::jobs::Reservation)>,
 }
 
@@ -242,8 +242,8 @@ impl Drop for Partial {
         if let Some((place, reserved)) = self.scheduler_slot.take() {
             objects::with_objects(|arena, _| arena.cancel_scheduler_slot(place, reserved));
         }
-        if let Some(stack) = self.kernel_stack.take() {
-            stack.cancel(usermode::free_kernel_stack);
+        if let Some((alloc, reserved)) = self.kernel_stack.take() {
+            objects::with_objects(|arena, _| arena.cancel_kernel_stack(alloc.slot, reserved));
         }
         if let Some(handles) = self.handles.take() {
             objects::with_objects(|arena, _| handles.discard(arena));
@@ -584,11 +584,11 @@ impl Partial {
     #[inline(never)]
     fn reserve_resources(&mut self) -> Result<(ObjectId, ThreadPlace, usize), LoadError> {
         self.handles = Some(ProcessHandles::initial().map_err(LoadError::Map)?);
-        let stack =
-            objects::with_objects(|arena, _| arena.reserve_charge(usermode::KERNEL_STACK_BYTES))
-                .prepare(usermode::allocate_kernel_stack)?;
-        let stack_slot = stack.value;
-        self.kernel_stack = Some(stack);
+        let alloc = usermode::allocate_kernel_stack(usermode::AllocateMode::DrainOnOom)?;
+        let stack_reserved =
+            objects::with_objects(|arena, _| arena.reserve_kernel_stack_charge(alloc));
+        let stack_slot = alloc.slot;
+        self.kernel_stack = Some((alloc, stack_reserved));
         let (place, slot_reserved) =
             objects::with_objects(|arena, _| arena.reserve_scheduler_slot())?;
         self.scheduler_slot = Some((place, slot_reserved));
@@ -604,11 +604,11 @@ impl Partial {
         (thread, process): (ObjectId, ObjectId),
     ) {
         self.space = None;
-        let stack = self
+        let (_, stack_reserved) = self
             .kernel_stack
             .take()
-            .unwrap_or_else(|| panic!("the first thread has a reserved stack"))
-            .commit(arena);
+            .unwrap_or_else(|| panic!("the first thread has a reserved stack"));
+        let stack_charge = arena.commit_charge(stack_reserved);
         let (_, slot_reserved) = self
             .scheduler_slot
             .take()
@@ -617,7 +617,7 @@ impl Partial {
         let thread = thread_mut(arena, thread)
             .unwrap_or_else(|_| panic!("a new process lost its first thread"));
         thread.process = process;
-        thread.stack_charge = Some(stack.charge);
+        thread.stack_charge = Some(stack_charge);
         thread.slot_charge = Some(slot_charge);
         objects::fault_port::assign_owner(thread);
     }
@@ -1017,8 +1017,8 @@ fn free_thread_stack(
     stack: Charged<usize>,
     slot_charge: objects::jobs::Charge,
 ) {
-    usermode::free_kernel_stack(stack.value);
-    arena.give_back(stack.charge);
+    arena.return_kernel_stack_charge(stack.value, stack.charge);
+    usermode::release_kernel_stack(stack.value);
     arena.return_scheduler_slot_charge(slot_charge);
 }
 
@@ -1128,25 +1128,18 @@ pub(crate) fn create_thread(
         handles.check_room(1)?;
     }
 
-    let stack = arena.stage(
-        usermode::KERNEL_STACK_BYTES,
-        usermode::allocate_kernel_stack,
-    )?;
+    let stack = usermode::allocate_kernel_stack(usermode::AllocateMode::Direct)?;
+    let stack_reserved = arena.reserve_kernel_stack_charge(stack);
     let (sched_place, slot_reserved) = match arena.reserve_scheduler_slot() {
         Ok(reserved) => reserved,
         Err(error) => {
-            usermode::free_kernel_stack(stack.value);
-            stack.cancel_in(arena);
+            arena.cancel_kernel_stack(stack.slot, stack_reserved);
             return Err(error);
         }
     };
     let inserted = (|| {
         let mut thread = arena.ensure_slots(1, |arena| {
-            let thread = new_thread(
-                arena,
-                (id, limits, mode),
-                ((sched_place, stack.value), name),
-            )?;
+            let thread = new_thread(arena, (id, limits, mode), ((sched_place, stack.slot), name))?;
             if let Some(handles) = handles
                 && let Err(error) = handles.ensure(arena, 1)
             {
@@ -1163,15 +1156,14 @@ pub(crate) fn create_thread(
         Ok(thread) => thread,
         Err(error) => {
             arena.cancel_scheduler_slot(sched_place, slot_reserved);
-            usermode::free_kernel_stack(stack.value);
-            stack.cancel_in(arena);
+            arena.cancel_kernel_stack(stack.slot, stack_reserved);
             return Err(error);
         }
     };
-    let stack = stack.commit(arena);
+    let stack_charge = arena.commit_charge(stack_reserved);
     let slot_charge = arena.commit_charge(slot_reserved);
     let record = thread_mut(arena, thread)?;
-    record.stack_charge = Some(stack.charge);
+    record.stack_charge = Some(stack_charge);
     record.slot_charge = Some(slot_charge);
 
     if let Some(entry) = local.threads.get_mut(place) {
@@ -1417,6 +1409,11 @@ pub(crate) fn forget_thread(
         let fault = stopped.fault.take();
         if was_created {
             scheduler::release_created(place);
+        } else {
+            assert!(
+                scheduler::claimed_on_place(place).is_none(),
+                "freeing kernel stack while leaving claim holds"
+            );
         }
         free_thread_stack(
             arena,
@@ -1692,7 +1689,7 @@ pub(crate) fn start_thread(
         crate::tests::linux_probe::before_foreign_start(place.index());
     }
     #[cfg(feature = "qemu-test")]
-    if stack_slot < usermode::KERNEL_STACK_SLOTS {
+    if stack_slot < usermode::USER_STACK_SLOTS {
         stack_room::arm_user_stack(stack_slot);
     }
     let started = scheduler::start(NewThread {
@@ -1706,7 +1703,7 @@ pub(crate) fn start_thread(
     });
     if let Err(error) = started {
         #[cfg(feature = "qemu-test")]
-        if stack_slot < usermode::KERNEL_STACK_SLOTS {
+        if stack_slot < usermode::USER_STACK_SLOTS {
             stack_room::disarm_user_stack(stack_slot);
         }
         drop_reference(arena, process);

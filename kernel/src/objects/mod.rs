@@ -70,6 +70,7 @@ pub(crate) struct ObjectArena {
     objects: Arena<Charged<Object>, ARENA_SLABS, SLAB_SLOTS>,
     vacant_backing: Option<Charge>,
     scheduler_vacant: Option<Charge>,
+    stack_cache: Option<Charge>,
     root_backing: Option<Charge>,
     live_by_kind: [usize; ObjectKind::ALL.len()],
     #[cfg(feature = "qemu-test")]
@@ -230,6 +231,46 @@ impl ObjectArena {
 
     pub(crate) fn return_scheduler_slot_charge(&mut self, charge: Charge) {
         self.add_scheduler_vacant(charge);
+    }
+
+    pub(crate) fn install_boot_stack_cache(&mut self) {
+        let reserved = self.job.reserve(process::usermode::KERNEL_STACK_BYTES);
+        let charge = self.job.commit(reserved);
+        self.stack_cache = Some(charge);
+    }
+
+    pub(crate) fn reserve_kernel_stack_charge(
+        &mut self,
+        alloc: process::usermode::AllocatedStack,
+    ) -> jobs::Reservation {
+        if alloc.from_cache {
+            self.give_back_stack_cache(process::usermode::KERNEL_STACK_BYTES);
+        }
+        self.job.reserve(process::usermode::KERNEL_STACK_BYTES)
+    }
+
+    pub(crate) fn return_kernel_stack_charge(&mut self, slot: usize, charge: Charge) {
+        if slot >= process::usermode::USER_STACK_SLOTS {
+            self.give_back(charge);
+        } else if let Some(cache) = &mut self.stack_cache {
+            cache.merge(charge);
+        } else {
+            self.stack_cache = Some(charge);
+        }
+    }
+
+    pub(crate) fn cancel_kernel_stack(&mut self, slot: usize, reserved: jobs::Reservation) {
+        let charge = self.job.commit(reserved);
+        self.return_kernel_stack_charge(slot, charge);
+        process::usermode::release_kernel_stack(slot);
+    }
+
+    pub(crate) fn give_back_stack_cache(&mut self, bytes: usize) {
+        let cache = self
+            .stack_cache
+            .as_mut()
+            .unwrap_or_else(|| panic!("every retained kernel stack has a bucket charge"));
+        cache.give_back_part(job_accounting::Usage::memory(bytes), &mut self.job);
     }
 
     pub(crate) fn record_root_growth(&mut self, reserved: jobs::Reservation, old_bytes: usize) {
@@ -906,6 +947,7 @@ static OBJECTS: Lock<Objects> = Lock::new(
             objects: Arena::empty(),
             vacant_backing: None,
             scheduler_vacant: None,
+            stack_cache: None,
             root_backing: None,
             live_by_kind: [0; ObjectKind::ALL.len()],
             #[cfg(feature = "qemu-test")]

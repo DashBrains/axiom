@@ -200,7 +200,7 @@ pub(super) fn run() {
             ),
             (baseline, heap),
         );
-    shared_pages(&mut checks, baseline);
+    let baseline = shared_pages(&mut checks, baseline);
     canceled_creation(&mut checks, baseline);
     quota_waitset_prepaid(&mut checks, baseline);
     failed_growth_leaves_nothing_behind(&mut checks, baseline);
@@ -753,7 +753,7 @@ fn pair_syscalls(checks: &mut Checks, baseline: Totals) {
         .equals(assert_recount(PrivateBacking::default()), baseline);
 }
 
-fn shared_pages(checks: &mut Checks, baseline: Totals) {
+fn shared_pages(checks: &mut Checks, baseline: Totals) -> Totals {
     const AT: u64 = user::WINDOW_START + 0x1000_0000;
     let span = Span::new(AT, user::PAGE_SIZE).expect("page span");
     let creator = UserContext::new().expect("creator");
@@ -848,9 +848,18 @@ fn shared_pages(checks: &mut Checks, baseline: Totals) {
         "the peer handle and existing tables keep their charges"
     );
     drop(peer);
+    let expected = Totals {
+        reserved: baseline.reserved,
+        committed: baseline
+            .committed
+            .checked_add(Usage::memory(process::usermode::KERNEL_STACK_BYTES))
+            .expect("second cached stack fits"),
+    };
+    let after = assert_recount(PrivateBacking::default());
     checks
         .check("one backing outlives its creator and inaccessible ranges need no tables")
-        .equals(assert_recount(PrivateBacking::default()), baseline);
+        .equals(after, expected);
+    after
 }
 
 /// A process pays for its control next to its record.
@@ -1463,6 +1472,7 @@ fn root_and_range_cross_old_limit(checks: &mut Checks, baseline: Totals) -> Tota
 fn scheduler_slab_growth_and_refusal(checks: &mut Checks, baseline: Totals) {
     use crate::scheduler;
 
+    let before_cached = process::usermode::spare_stack_count();
     assert_eq!(scheduler::installed_slabs(), 1);
     let holder = UserContext::new().expect("first process");
     let holder_id = process::object_id(holder.handle()).expect("process id");
@@ -1493,7 +1503,10 @@ fn scheduler_slab_growth_and_refusal(checks: &mut Checks, baseline: Totals) {
     assert_eq!(scheduler::installed_slabs(), 1);
     let after_refusal = assert_recount(PrivateBacking::default());
     assert_eq!(after_refusal.reserved, full_slab.reserved);
-    assert_eq!(after_refusal.committed, full_slab.committed);
+    assert_eq!(
+        after_refusal.committed.memory,
+        full_slab.committed.memory + process::usermode::KERNEL_STACK_BYTES
+    );
 
     // Crossing the 16-slot slab installs the second slab and accounts for every byte.
     let extra = UserContext::new().expect("second slab process");
@@ -1508,14 +1521,26 @@ fn scheduler_slab_growth_and_refusal(checks: &mut Checks, baseline: Totals) {
     });
     drop(holder);
 
-    let expected = Totals {
+    let retained_delta = (process::usermode::spare_stack_count() - before_cached)
+        * process::usermode::KERNEL_STACK_BYTES;
+    let cached_expected = Totals {
         reserved: baseline.reserved,
         committed: baseline
             .committed
-            .checked_add(Usage::memory(scheduler::Slab::BYTES))
-            .expect("retained scheduler slab fits"),
+            .checked_add(Usage::memory(scheduler::Slab::BYTES + retained_delta))
+            .expect("retained slab and stack cache fit"),
+    };
+    assert_eq!(assert_recount(PrivateBacking::default()), cached_expected);
+    assert!(process::usermode::drain_spare_stacks() >= process::usermode::SPARE_STACKS);
+    assert_eq!(process::usermode::spare_stack_count(), 0);
+    let drained_expected = Totals {
+        reserved: baseline.reserved,
+        committed: Usage::memory(
+            baseline.committed.memory + scheduler::Slab::BYTES
+                - before_cached * process::usermode::KERNEL_STACK_BYTES,
+        ),
     };
     checks
         .check("scheduler slab growth and failed-growth rollback keep exact charges")
-        .equals(assert_recount(PrivateBacking::default()), expected);
+        .equals(assert_recount(PrivateBacking::default()), drained_expected);
 }

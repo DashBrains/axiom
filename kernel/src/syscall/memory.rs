@@ -107,7 +107,16 @@ pub(super) fn create(
         handles.check_room(1)
     })?;
 
-    let mut pages = Pages::promise(size / user::PAGE_SIZE).map_err(AxiomError::from)?;
+    let count = size / user::PAGE_SIZE;
+    let mut pages = match Pages::promise(count) {
+        Ok(pages) => pages,
+        Err(memory::MemoryError::OutOfFrames)
+            if crate::process::usermode::drain_spare_stacks() != 0 =>
+        {
+            Pages::promise(count).map_err(AxiomError::from)?
+        }
+        Err(error) => return Err(AxiomError::from(error).into()),
+    };
     while !pages.supply().map_err(AxiomError::from)? {
         #[cfg(feature = "test-threads")]
         crate::tests::hooks::between_creates();

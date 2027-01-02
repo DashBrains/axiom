@@ -8,15 +8,16 @@ use abi::user;
 use cpu_state::{CpuIndex, MAX_CPUS};
 
 use super::usermode::{
-    self, KERNEL_STACK_BYTES, KERNEL_STACK_SLOTS, idle_stack_base, kernel_stack_base,
+    self, KERNEL_STACK_BYTES, USER_STACK_SLOTS, idle_stack_base, kernel_stack_base,
 };
 use crate::memory;
 
 const PATTERN: u64 = 0x55AA_55AA_55AA_55AA;
 const MIN_FREE_BYTES: usize = 512;
 const BOOT_STACK_BYTES: u64 = 80 * 1024;
+const USER_WORDS: usize = USER_STACK_SLOTS / u64::BITS as usize;
 
-static ARMED_USER: AtomicU64 = AtomicU64::new(0);
+static ARMED_USER: [AtomicU64; USER_WORDS] = [const { AtomicU64::new(0) }; USER_WORDS];
 static ARMED_IDLE: AtomicU64 = AtomicU64::new(0);
 static BOOT_BASE: AtomicU64 = AtomicU64::new(0);
 static BOOT_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -54,24 +55,31 @@ pub(crate) fn init_boot_stack() {
 
 /// Fills user stack `slot` before the thread's initial switch frame is written.
 pub(crate) fn arm_user_stack(slot: usize) {
-    assert!(slot < KERNEL_STACK_SLOTS, "user stack slot out of range");
+    assert!(slot < USER_STACK_SLOTS, "user stack slot out of range");
     // SAFETY: `slot` belongs to an unstarted thread; nothing runs on it.
     unsafe { fill_range(kernel_stack_base(slot), usermode::kernel_stack_top(slot)) };
-    ARMED_USER.fetch_or(1u64 << slot, Ordering::Release);
+    if let Some(word) = ARMED_USER.get(slot >> 6) {
+        word.fetch_or(1u64 << (slot & 63), Ordering::Release);
+    }
 }
 
 /// Clears the armed bit when starting a thread fails before it can run.
 pub(crate) fn disarm_user_stack(slot: usize) {
-    assert!(slot < KERNEL_STACK_SLOTS, "user stack slot out of range");
-    ARMED_USER.fetch_and(!(1u64 << slot), Ordering::AcqRel);
+    assert!(slot < USER_STACK_SLOTS, "user stack slot out of range");
+    if let Some(word) = ARMED_USER.get(slot >> 6) {
+        word.fetch_and(!(1u64 << (slot & 63)), Ordering::AcqRel);
+    }
 }
 
-/// Scans a reclaimed user stack if a thread actually ran on it.
+/// Scans a reclaimed user stack if a thread actually ran on it, before the slot
+/// returns to the stack cache or enters reclaim while still mapped.
 pub(crate) fn scan_user_stack(slot: usize) {
-    assert!(slot < KERNEL_STACK_SLOTS, "user stack slot out of range");
-    let mask = 1u64 << slot;
-    if ARMED_USER.fetch_and(!mask, Ordering::Acquire) & mask != 0 {
-        // SAFETY: the thread is stopped and unclaimed; `slot` is still reserved.
+    assert!(slot < USER_STACK_SLOTS, "user stack slot out of range");
+    let mask = 1u64 << (slot & 63);
+    if let Some(word) = ARMED_USER.get(slot >> 6)
+        && word.fetch_and(!mask, Ordering::Acquire) & mask != 0
+    {
+        // SAFETY: the thread is stopped and unclaimed; `slot` is still mapped.
         unsafe { scan_and_record(kernel_stack_base(slot), KERNEL_STACK_BYTES) };
     }
 }
@@ -112,10 +120,13 @@ fn collect_final() -> Option<(usize, usize)> {
         // SAFETY: `BOOT_BASE..BOOT_BASE + boot_size` is the mapped boot stack.
         unsafe { scan_and_record(BOOT_BASE.load(Ordering::Relaxed), boot_size) };
     }
-    let armed_user = ARMED_USER.load(Ordering::Acquire);
-    for slot in 0..KERNEL_STACK_SLOTS {
-        if armed_user & (1u64 << slot) != 0 {
-            // SAFETY: user stack `slot` is mapped; atomic reads stop below live frames.
+    for (word_index, word) in ARMED_USER.iter().enumerate() {
+        let mut bits = word.load(Ordering::Acquire);
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let slot = (word_index << 6) | bit;
+            // SAFETY: armed slots stay mapped until `scan_user_stack` clears the bit.
             unsafe { scan_and_record(kernel_stack_base(slot), KERNEL_STACK_BYTES) };
         }
     }

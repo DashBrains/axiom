@@ -15,15 +15,16 @@ use cpu_state::{CpuIndex, MAX_CPUS};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use crate::arch::paging::KERNEL_MANAGED_START;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 #[cfg(feature = "qemu-test")]
 use crate::arch::paging::UserAccess;
+use crate::arch::paging::{KERNEL_MANAGED_START, LEAF_TABLE_BYTES, confirm_all};
 #[cfg(feature = "qemu-test")]
 use crate::arch::testing::programs::{self, Program};
 #[cfg(feature = "qemu-test")]
 use crate::console;
 use crate::memory::{self, Pages};
-#[cfg(feature = "qemu-test")]
 use crate::objects;
 use crate::objects::address_space;
 #[cfg(feature = "qemu-test")]
@@ -46,121 +47,232 @@ pub(crate) const STACK_PAGES: u64 = abi::process::STACK_PAGES;
 pub(crate) const STACK_REGION: (u64, u64) = abi::process::STACK_REGION;
 /// The kernel stack pool starts 1 GiB into the managed window. Slot `n`
 /// starts at `BASE + n * STRIDE` with a guard page, followed by its pages.
+/// Permanent secondary idle stacks occupy the first `IDLE_STACK_SLOTS` slots;
+/// user thread stacks follow immediately above them.
 const KERNEL_STACK_BASE: u64 = KERNEL_MANAGED_START + 0x4000_0000;
 const KERNEL_STACK_STRIDE: u64 = 0x1_0000;
-const KERNEL_STACK_PAGES: u64 = 4;
+pub(crate) const KERNEL_STACK_PAGES: u64 = 4;
 pub(crate) const KERNEL_STACK_BYTES: usize = {
     let bytes = KERNEL_STACK_PAGES * user::PAGE_SIZE;
     usize::from_ne_bytes(bytes.to_ne_bytes())
 };
-/// User threads that can exist at once, created and live. Each has one kernel
-/// stack, and all of them are mapped at boot (P6).
+pub(crate) const IDLE_STACK_SLOTS: usize = MAX_CPUS - 1;
+/// Virtual stack slots addressable for user threads (matching the scheduler directory).
+pub(crate) const USER_STACK_SLOTS: usize = crate::scheduler::USER_THREADS;
+const SLOT_WORDS: usize = USER_STACK_SLOTS / u64::BITS as usize;
+const _: () = assert!(USER_STACK_SLOTS.is_multiple_of(u64::BITS as usize));
+/// Program-visible user thread stack cap until piece 4 widens IPC counters.
 pub(crate) const KERNEL_STACK_SLOTS: usize = 32;
+/// Spare stacks that stay mapped for the next threads after a reclaim.
+pub(crate) const SPARE_STACKS: usize = 8;
+/// Stacks unmapped together for one confirmation of all CPUs. The reaper starts
+/// when this many lie above `SPARE_STACKS`, so single exits never interrupt a CPU.
+pub(crate) const RECLAIM_BATCH: usize = 8;
 
-/// Bitmask over the fixed ring-0 kernel stack pool (`KERNEL_STACK_SLOTS`).
-#[derive(Clone, Copy)]
-struct StackMask(u32);
+/// Policy for low-memory cache drain during stack allocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AllocateMode {
+    Direct,
+    DrainOnOom,
+}
 
-const _: () = assert!(KERNEL_STACK_SLOTS <= u32::BITS as usize);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReclaimMode {
+    Batch,
+    Drain,
+}
 
-impl StackMask {
-    const EMPTY: Self = Self(0);
+/// Outcome of acquiring a user kernel stack slot.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AllocatedStack {
+    pub(crate) slot: usize,
+    pub(crate) from_cache: bool,
+}
 
-    const fn bit(slot: usize) -> u32 {
-        if slot < KERNEL_STACK_SLOTS {
-            1 << slot
-        } else {
-            0
+struct StackPool {
+    in_use: usize,
+    taken: usize,
+    slot_busy: [u64; SLOT_WORDS],
+    spare: [u16; USER_STACK_SLOTS],
+    spare_len: usize,
+}
+
+impl StackPool {
+    const EMPTY: Self = Self {
+        in_use: 0,
+        taken: 0,
+        slot_busy: [0; SLOT_WORDS],
+        spare: [0; USER_STACK_SLOTS],
+        spare_len: 0,
+    };
+
+    fn reserve_virtual_slot(&mut self) -> Option<usize> {
+        for (word_index, word) in self.slot_busy.iter_mut().enumerate() {
+            let free = !*word;
+            if free != 0 {
+                let bit = free.trailing_zeros() as usize;
+                *word |= 1_u64 << bit;
+                return Some((word_index << 6) | bit);
+            }
+        }
+        None
+    }
+
+    fn release_virtual_slot(&mut self, slot: usize) {
+        if let Some(word) = self.slot_busy.get_mut(slot >> 6) {
+            let mask = 1_u64 << (slot & 63);
+            debug_assert!(*word & mask != 0, "virtual stack slot freed twice");
+            *word &= !mask;
         }
     }
 
-    const fn insert(&mut self, slot: usize) {
-        self.0 |= Self::bit(slot);
-    }
-    const fn remove(&mut self, slot: usize) {
-        self.0 &= !Self::bit(slot);
-    }
-
-    fn first_missing(self) -> Option<usize> {
-        (0..KERNEL_STACK_SLOTS).find(|&slot| self.0 & Self::bit(slot) == 0)
+    fn pop_spare(&mut self) -> Option<usize> {
+        let len = self.spare_len.checked_sub(1)?;
+        self.spare_len = len;
+        SPARE_COUNT.store(len, Ordering::Release);
+        self.spare.get(len).copied().map(usize::from)
     }
 
-    #[cfg(feature = "qemu-test")]
-    const fn len(self) -> u32 {
-        self.0.count_ones()
+    fn pop_reclaim(&mut self, out: &mut [usize; RECLAIM_BATCH], mode: ReclaimMode) -> usize {
+        let keep = match mode {
+            ReclaimMode::Batch => SPARE_STACKS,
+            ReclaimMode::Drain => 0,
+        };
+        let count = self.spare_len.saturating_sub(keep).min(RECLAIM_BATCH);
+        for (dst, slot) in out
+            .iter_mut()
+            .zip(core::iter::from_fn(|| self.pop_spare()).take(count))
+        {
+            *dst = slot;
+        }
+        count
     }
 }
 
-/// The kernel stack slots in use. The lock is taken alone or after `OBJECTS`,
-/// and nothing is taken after it.
-static KERNEL_STACKS_USED: Lock<StackMask> = Lock::new(LockName::KernelStacks, StackMask::EMPTY);
+/// Kernel stack slot allocator and the list of spare mapped stacks.
+static KERNEL_STACKS: Lock<StackPool> = Lock::new(LockName::KernelStacks, StackPool::EMPTY);
+static SPARE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Prepares user execution: checks that the kernel's own table leaves the
-/// user window unused (U1), and maps the guarded kernel stack
-/// pool. Runs once, after memory and objects, before any address space is
-/// created (the pool must exist before the kernel half freezes, P6).
+/// Prepares user execution: checks the user window (U1), maps permanent idle
+/// stacks, prepares the initial stack leaf table, and warms one cached stack.
 pub(crate) fn init() -> Result<(), AxiomError> {
     if !memory::user_window_unmapped()? {
         return Err(AxiomError::Busy);
     }
-    // The secondary CPU idle stacks follow the user-thread kernel stacks.
-    for slot in 0..(KERNEL_STACK_SLOTS + MAX_CPUS - 1) as u64 {
+    for slot in 0..IDLE_STACK_SLOTS as u64 {
         memory::map_kernel_stack(
             KERNEL_STACK_BASE + slot * KERNEL_STACK_STRIDE,
             KERNEL_STACK_PAGES,
         )?;
     }
+    let first_user = kernel_stack_region_base(0) + user::PAGE_SIZE;
+    let end_user = kernel_stack_region_base(KERNEL_STACK_SLOTS - 1) + user::PAGE_SIZE;
+    if first_user / LEAF_TABLE_BYTES as u64 != end_user / LEAF_TABLE_BYTES as u64 {
+        memory::prepare_kernel_stack_table(end_user)?;
+    }
+    let slot = KERNEL_STACKS
+        .lock()
+        .reserve_virtual_slot()
+        .ok_or(AxiomError::OutOfMemory)?;
+    memory::map_kernel_stack(kernel_stack_region_base(slot), KERNEL_STACK_PAGES)?;
+    objects::with_objects(|arena, _| arena.install_boot_stack_cache());
+    let mut pool = KERNEL_STACKS.lock();
+    pool.spare[0] = u16::try_from(slot).unwrap_or_else(|_| panic!("stack slot fits u16"));
+    pool.spare_len = 1;
+    SPARE_COUNT.store(1, Ordering::Release);
     Ok(())
 }
 
-/// Lowest mapped byte of the kernel stack in `slot`, directly above its guard page.
-#[cfg(feature = "qemu-test")]
-pub(super) fn kernel_stack_base(slot: usize) -> u64 {
-    KERNEL_STACK_BASE + slot as u64 * KERNEL_STACK_STRIDE + user::PAGE_SIZE
+const fn kernel_stack_region_base(slot: usize) -> u64 {
+    KERNEL_STACK_BASE + (IDLE_STACK_SLOTS + slot) as u64 * KERNEL_STACK_STRIDE
 }
 
-/// Top of the kernel stack in `slot`.
+/// Lowest mapped byte of user kernel stack `slot`, directly above its guard page.
+#[cfg(feature = "qemu-test")]
+pub(super) fn kernel_stack_base(slot: usize) -> u64 {
+    kernel_stack_region_base(slot) + user::PAGE_SIZE
+}
+
+/// Top of user kernel stack `slot`.
 pub(crate) fn kernel_stack_top(slot: usize) -> u64 {
     #[cfg(feature = "test-smp-ipc")]
     if slot >= test_stacks::BASE {
         return test_stacks::top(slot);
     }
-    KERNEL_STACK_BASE
-        + slot as u64 * KERNEL_STACK_STRIDE
-        + (KERNEL_STACK_PAGES + 1) * user::PAGE_SIZE
+    kernel_stack_region_base(slot) + (KERNEL_STACK_PAGES + 1) * user::PAGE_SIZE
 }
 
 /// Lowest mapped byte of a secondary CPU's permanent idle stack.
 #[cfg(feature = "qemu-test")]
 pub(super) fn idle_stack_base(cpu: CpuIndex) -> u64 {
     assert_ne!(cpu, CpuIndex::BOOT);
-    kernel_stack_base(KERNEL_STACK_SLOTS + cpu.get() - 1)
+    KERNEL_STACK_BASE + (cpu.get() - 1) as u64 * KERNEL_STACK_STRIDE + user::PAGE_SIZE
 }
 
 /// The permanent idle stack of a secondary CPU, outside the user-thread pool.
 pub(crate) fn idle_stack_top(cpu: CpuIndex) -> u64 {
     assert_ne!(cpu, CpuIndex::BOOT);
-    kernel_stack_top(KERNEL_STACK_SLOTS + cpu.get() - 1)
+    KERNEL_STACK_BASE
+        + (cpu.get() - 1) as u64 * KERNEL_STACK_STRIDE
+        + (KERNEL_STACK_PAGES + 1) * user::PAGE_SIZE
 }
 
-/// Reserves a kernel stack slot for a new thread.
-pub(crate) fn allocate_kernel_stack() -> Result<usize, AxiomError> {
-    let mut used = KERNEL_STACKS_USED.lock();
-    if let Some(slot) = used.first_missing() {
-        used.insert(slot);
-        return Ok(slot);
+/// Acquires a user kernel stack slot, reusing a spare one or mapping four
+/// frames on demand. `DrainOnOom` requires no locks held and interrupts on.
+pub(crate) fn allocate_kernel_stack(mode: AllocateMode) -> Result<AllocatedStack, AxiomError> {
+    let slot = {
+        let mut pool = KERNEL_STACKS.lock();
+        if pool.in_use + pool.taken >= KERNEL_STACK_SLOTS {
+            drop(pool);
+            #[cfg(feature = "test-smp-ipc")]
+            {
+                return test_stacks::allocate().map(|slot| AllocatedStack {
+                    slot,
+                    from_cache: false,
+                });
+            }
+            #[cfg(not(feature = "test-smp-ipc"))]
+            return Err(AxiomError::OutOfMemory);
+        }
+        if let Some(slot) = pool.pop_spare() {
+            pool.in_use += 1;
+            return Ok(AllocatedStack {
+                slot,
+                from_cache: true,
+            });
+        }
+        let Some(slot) = pool.reserve_virtual_slot() else {
+            return Err(AxiomError::OutOfMemory);
+        };
+        pool.in_use += 1;
+        slot
+    };
+
+    let base = kernel_stack_region_base(slot);
+    let mapped = match memory::map_kernel_stack(base, KERNEL_STACK_PAGES) {
+        Ok(_) => Ok(()),
+        Err(memory::MemoryError::OutOfFrames)
+            if mode == AllocateMode::DrainOnOom && drain_spare_stacks() != 0 =>
+        {
+            memory::map_kernel_stack(base, KERNEL_STACK_PAGES).map(|_| ())
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = mapped {
+        let mut pool = KERNEL_STACKS.lock();
+        pool.release_virtual_slot(slot);
+        pool.in_use -= 1;
+        return Err(error.into());
     }
-    drop(used);
-    #[cfg(feature = "test-smp-ipc")]
-    {
-        test_stacks::allocate()
-    }
-    #[cfg(not(feature = "test-smp-ipc"))]
-    Err(AxiomError::OutOfMemory)
+    Ok(AllocatedStack {
+        slot,
+        from_cache: false,
+    })
 }
 
-/// Returns a kernel stack slot. No thread runs on the stack.
-pub(crate) fn free_kernel_stack(slot: usize) {
+/// Returns a user kernel stack slot to the spare stacks.
+/// Caller must already have transferred the stack charge into `stack_cache`.
+pub(crate) fn release_kernel_stack(slot: usize) {
     #[cfg(feature = "test-smp-ipc")]
     if slot >= test_stacks::BASE {
         test_stacks::free(slot);
@@ -168,13 +280,102 @@ pub(crate) fn free_kernel_stack(slot: usize) {
     }
     #[cfg(feature = "qemu-test")]
     super::stack_room::scan_user_stack(slot);
-    KERNEL_STACKS_USED.lock().remove(slot);
+
+    let wake_reaper = {
+        let mut guard = KERNEL_STACKS.lock();
+        let pool = &mut *guard;
+        pool.in_use -= 1;
+        let encoded = u16::try_from(slot).unwrap_or_else(|_| panic!("stack slot fits u16"));
+        let dst = pool
+            .spare
+            .get_mut(pool.spare_len)
+            .unwrap_or_else(|| panic!("spare stack list full"));
+        *dst = encoded;
+        pool.spare_len += 1;
+        SPARE_COUNT.store(pool.spare_len, Ordering::Release);
+        reclaim_ready()
+    };
+    if wake_reaper {
+        crate::scheduler::work_for_kernel_thread();
+    }
 }
 
-/// Kernel stack slots in use.
+pub(crate) fn reclaim_ready() -> bool {
+    spare_stack_count() >= SPARE_STACKS + RECLAIM_BATCH
+}
+
+pub(crate) fn has_reclaimable_stacks() -> bool {
+    let pool = KERNEL_STACKS.lock();
+    pool.in_use + pool.taken < KERNEL_STACK_SLOTS && pool.spare_len != 0
+}
+
+/// Gives back one batch of the spare stacks above `SPARE_STACKS`.
+pub(crate) fn reclaim_stack_batch() -> usize {
+    reclaim_stacks(ReclaimMode::Batch)
+}
+
+/// Gives all spare stacks back to the frame allocator.
+pub(crate) fn drain_spare_stacks() -> usize {
+    reclaim_stacks(ReclaimMode::Drain)
+}
+
+fn reclaim_stacks(mode: ReclaimMode) -> usize {
+    crate::synchronization::assert_no_lock("kernel stack reclaim");
+    debug_assert!(
+        crate::arch::interrupts_enabled(),
+        "kernel stack reclaim with interrupts off (S2)"
+    );
+    const BATCH_FRAMES: usize = RECLAIM_BATCH * (KERNEL_STACK_BYTES / 4096);
+    let mut total = 0;
+
+    loop {
+        let mut slots = [0_usize; RECLAIM_BATCH];
+        let count = KERNEL_STACKS.lock().pop_reclaim(&mut slots, mode);
+        if count == 0 {
+            break;
+        }
+        let mut bases = [0_u64; RECLAIM_BATCH];
+        for (dst, &slot) in bases.iter_mut().zip(slots.iter()).take(count) {
+            *dst = kernel_stack_region_base(slot);
+        }
+        let mut frames: [Option<memory::Frame>; BATCH_FRAMES] = [const { None }; BATCH_FRAMES];
+        let unmapped = memory::unmap_kernel_stack_batch(
+            bases.get(..count).unwrap_or(&[]),
+            KERNEL_STACK_PAGES,
+            &mut frames,
+        );
+        confirm_all();
+        #[cfg(feature = "test-smp")]
+        crate::tests::smp::before_stack_frames_freed();
+        memory::free_kernel_stack_frames(frames.get_mut(..unmapped).unwrap_or(&mut []));
+
+        {
+            let mut pool = KERNEL_STACKS.lock();
+            for &slot in slots.iter().take(count) {
+                pool.release_virtual_slot(slot);
+            }
+        }
+        objects::with_objects(|arena, _| {
+            arena.give_back_stack_cache(count * KERNEL_STACK_BYTES);
+        });
+        total += count;
+        if mode == ReclaimMode::Batch {
+            break;
+        }
+    }
+    total
+}
+
+/// Free stacks that stay mapped for the next thread.
+pub(crate) fn spare_stack_count() -> usize {
+    SPARE_COUNT.load(Ordering::Acquire)
+}
+
+/// User kernel stack slots in use (including test-reserved slots).
 #[cfg(feature = "qemu-test")]
 pub(crate) fn kernel_stacks_in_use() -> u32 {
-    KERNEL_STACKS_USED.lock().len()
+    let pool = KERNEL_STACKS.lock();
+    u32::try_from(pool.in_use + pool.taken).unwrap_or(u32::MAX)
 }
 
 #[cfg(feature = "test-smp-ipc")]
@@ -186,13 +387,12 @@ mod test_stacks {
     use core::mem::MaybeUninit;
 
     use abi::AxiomError;
-    use cpu_state::MAX_CPUS;
 
-    use super::{KERNEL_STACK_BYTES, KERNEL_STACK_SLOTS};
+    use super::{KERNEL_STACK_BYTES, USER_STACK_SLOTS};
     use crate::memory::heap;
     use crate::synchronization::{Lock, LockName};
 
-    pub(super) const BASE: usize = KERNEL_STACK_SLOTS + MAX_CPUS;
+    pub(super) const BASE: usize = USER_STACK_SLOTS;
 
     #[repr(align(16))]
     struct StackBuf {
@@ -280,7 +480,7 @@ mod test_stacks {
     feature = "test-services",
     feature = "thread-hooks"
 ))]
-pub(crate) struct TakenStacks(StackMask);
+pub(crate) struct TakenStacks(usize);
 
 #[cfg(any(
     feature = "test-spawn",
@@ -290,17 +490,16 @@ pub(crate) struct TakenStacks(StackMask);
 impl TakenStacks {
     /// Leaves at most `free` slots.
     pub(crate) fn all_but(free: usize) -> Self {
-        let mut taken = StackMask::EMPTY;
-        while (kernel_stacks_in_use() as usize) < KERNEL_STACK_SLOTS - free {
-            if let Ok(slot) = allocate_kernel_stack() {
-                taken.insert(slot);
-            }
-        }
-        Self(taken)
+        let mut pool = KERNEL_STACKS.lock();
+        let take = KERNEL_STACK_SLOTS
+            .saturating_sub(free)
+            .saturating_sub(pool.in_use + pool.taken);
+        pool.taken += take;
+        Self(take)
     }
 
     pub(crate) fn count(&self) -> usize {
-        self.0.len() as usize
+        self.0
     }
 }
 
@@ -311,9 +510,7 @@ impl TakenStacks {
 ))]
 impl Drop for TakenStacks {
     fn drop(&mut self) {
-        for slot in (0..KERNEL_STACK_SLOTS).filter(|&slot| self.0.0 & StackMask::bit(slot) != 0) {
-            free_kernel_stack(slot);
-        }
+        KERNEL_STACKS.lock().taken -= self.0;
     }
 }
 

@@ -1364,7 +1364,6 @@ pub(crate) fn claimed_on(slot: usize) -> Option<CpuIndex> {
     SCHEDULER.lock().claims.holder_at_index(slot)
 }
 
-#[cfg(feature = "smp-user-hooks")]
 pub(crate) fn claimed_on_place(place: ThreadPlace) -> Option<CpuIndex> {
     SCHEDULER.lock().claims.holder(place)
 }
