@@ -944,6 +944,8 @@ held across a blocking path, a page fault, a wait for a pager, or a wait for
 another CPU. Measurements decide whether it is split later. Today `OBJECTS` is this
 lock. Memory, the heap, the scheduler, the device registry, the network
 driver, and the console have small locks of their own, all in one order.
+Eligible native messages without handles can use the process, address-space,
+and channel pair locks. A global round handles page waits and wait-set notifications.
 The kernel lock protects the owners and waiters of file turns. File calls
 park for those turns and poll the disk outside the kernel lock. The kernel
 thread advances independent teardown and device work while it waits for the

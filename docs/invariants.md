@@ -239,7 +239,7 @@ cited below.
   | 2 | `OBJECTS`, the kernel lock: the object arena, the kernel handle table, and the root job ledger |
   | 2.1 | Process. The control holds the table, admission mark, member IDs, live slots, console input claim, and call cleanup with reply reservations in separate, charged backing. |
   | 2.2 | Address space. Stable backing holds the root and its charge, range table, end mark, and page and word waiters. |
-  | 2.3 | Native channel pair. Both ends use one lock. |
+  | 2.3 | Native channel pair. Both ends share one lock for queue effects, waiter lists, watcher presence, call routes, and rights counts. |
   | 2.4 | Reserved for the wait set. |
   | 3 | `PCI`: the device registry and configuration space |
   | 4 | `NET`: the network driver |
@@ -259,13 +259,15 @@ cited below.
     to take an instance twice panics and names both locks. The panic path
     takes no lock (A5). The `smp-lock` case holds 1,024 instances and checks
     release out of order, recursion, and rank violations.
-  - A system-call round (U7) holds `OBJECTS` and takes the space lock for each
-    user-memory check or copy. The round may also take `MEMORY`, the input lock,
+  - A global system-call round (U7) holds `OBJECTS` and takes the space lock for
+    user-memory checks and copies. A local native send or receive takes Process,
+    Space, then one Pair and drops all three before any global replay.
+    A global round may also take `MEMORY`, the input lock,
     or `NET` for an individual step. It prints nothing (C7). A mapping change
     holds `OBJECTS` and its space lock for the range, and takes `MEMORY` to
     change the page tables (G4). It drops the space lock before a pause, remote
-    confirmation, or a release that can drop the last reference. Wakes and
-    marks are set under `OBJECTS`. Scheduler waits and the choice of the next
+    confirmation, or a release that can drop the last reference. Native channel
+    publication wakes by generational place under Pair. Scheduler waits and the choice of the next
     thread take no object lock (X3, S6). The object hold can update the scheduler's
     copy of a driver's port ranges. The switch takes no object lock.
     Teardown detaches a space's root and ranges under both locks. Reclamation
@@ -2053,6 +2055,11 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     wake native channel waiters under Pair and release Space and Pair
     before publishing wait-set notifications. The global path still
     serializes changes to the graph of carried endpoints with `OBJECTS`.
+  - Eligible local rounds check the live handle and its rights under Process,
+    protect the copy under Space, and change only a handle-free queue entry
+    under Pair. They require both sides to be unwatched. A cached binding
+    borrows the Pair through the live handle, and the claim retains the
+    Process and Space controls.
 - **X2 — Queued handles are owned, bounded, and released.**
   - A queued message owns one arena reference per handle. Receive moves
     those references into the receiver's table. Destroying a legacy end or
@@ -2085,6 +2092,8 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     the calling thread's job. Empty native buffers and legacy messages
     use their existing prepaid backing. Receipt, queue discard, and the
     end of a call return each charge once, after the allocation is freed.
+    A local draft uses existing heap backing and returns its charge before
+    replay. A local receive frees its payload after dropping the owner locks.
   - A committed call reserves slots in its calling process's table.
     Other operations cannot use them. Delivery fills the slots it needs.
     The thread returns the other slots when the call ends, also if the thread has

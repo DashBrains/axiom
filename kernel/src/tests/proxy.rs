@@ -193,7 +193,7 @@ impl Sibling {
     }
 
     /// As [`Proxy::post_six`].
-    #[cfg(feature = "test-threads")]
+    #[cfg(any(feature = "test-threads", feature = "test-smp-ipc"))]
     pub(super) fn post_six(&mut self, number: u64, args: [u64; 6]) {
         self.caller.post_six(number, args);
     }

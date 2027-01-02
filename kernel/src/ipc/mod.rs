@@ -17,8 +17,8 @@
 //!   endpoints (nesting is one level deep, which bounds release chains).
 //! - **Waiting:** a receiver watches its own queue and a sender watches
 //!   the peer's queue. Enqueue, dequeue, and endpoint destruction wake the
-//!   affected slots under `OBJECTS`, and put the entries of wait sets on their
-//!   ready lists ([`changed`]).
+//!   affected native waiters under Pair. Legacy waiters and wait-set entries
+//!   publish under `OBJECTS` ([`changed`]).
 //! - **Bounds:** at most [`QUEUE_MESSAGES`] messages of [`MAX_BYTES`]
 //!   bytes and [`MAX_HANDLES`] handles per old endpoint. New endpoints
 //!   reserve queue slots at creation, and sends allocate the message bytes.
@@ -43,6 +43,8 @@ use crate::scheduler::{self, WaitList};
 pub(crate) mod calls;
 mod pair;
 mod queue;
+#[cfg(feature = "job-recount")]
+pub(crate) mod recount;
 
 use pair::{Control, Pair, Shared, Side};
 
@@ -133,11 +135,25 @@ impl Payload {
         Ok(Self(Charged { value, charge }))
     }
 
+    pub(crate) fn allocate_local(length: usize) -> Result<Self, AxiomError> {
+        let [charge] = IpcCharge::reserve([(IpcPayer, Self::usage(length)?)])?;
+        let value = Self::buffer_with(length, &charge, crate::memory::heap::try_allocate_bytes)?;
+        Ok(Self(Charged { value, charge }))
+    }
+
     pub(crate) fn allocate_buffer(
         length: usize,
         charge: &IpcCharge,
     ) -> Result<Vec<u8>, AxiomError> {
-        let mut bytes = crate::memory::heap::allocate_bytes(charge.payload_bytes())?;
+        Self::buffer_with(length, charge, crate::memory::heap::allocate_bytes)
+    }
+
+    fn buffer_with(
+        length: usize,
+        charge: &IpcCharge,
+        allocate: impl FnOnce(usize) -> Result<Vec<u8>, AxiomError>,
+    ) -> Result<Vec<u8>, AxiomError> {
+        let mut bytes = allocate(charge.payload_bytes())?;
         assert_eq!(
             bytes.capacity(),
             charge.payload_bytes(),
@@ -331,6 +347,14 @@ impl LockedEnd<'_> {
 }
 
 impl BoundEnd<'_> {
+    pub(crate) fn lock(&self) -> LockedEnd<'_> {
+        LockedEnd {
+            control: self.pair,
+            side: self.side,
+            pair: self.pair.lock(),
+        }
+    }
+
     pub(crate) fn pin(&self, arena: &ObjectArena, id: ObjectId) -> PairOwner {
         let owner = endpoint(arena, id)
             .and_then(|end| end.pair_owner().ok())

@@ -415,9 +415,8 @@ pub(crate) struct PrivateBacking<'a> {
     pub(crate) draft: Option<&'a crate::memory::Pages>,
 }
 
-/// Rebuilds the totals while the fixture holds its resources at a known state.
-/// No other CPU may send, finish a call or free a queue meanwhile, because the
-/// charges of messages are returned without `OBJECTS`.
+/// Rebuilds the totals while the fixture holds detached backing at a known state.
+/// Close local admission and wait for active IPC refunds before taking `OBJECTS`.
 #[cfg(feature = "job-recount")]
 pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
     use core::mem::size_of_val;
@@ -425,6 +424,7 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
     use super::{Object, PROCESS_BYTES, ThreadLife, fault_port};
     use crate::{memory, process::usermode, scheduler};
 
+    let _admission = crate::ipc::recount::Recount::close();
     with_objects(|arena, kernel| {
         let occupied = arena.objects.live() + arena.objects.reserved_slots();
         let vacant = (arena.objects.capacity() - occupied) * ObjectArena::SLOT_BYTES;

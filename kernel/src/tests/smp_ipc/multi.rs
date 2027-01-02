@@ -136,7 +136,7 @@ pub(super) fn at(point: Point) {
     }
 }
 
-fn receive(proxy: &mut Proxy, end: Handle) {
+pub(super) fn receive(proxy: &mut Proxy, end: Handle) {
     proxy.post_six(
         syscall::CHANNEL_RECEIVE,
         [raw(end), DATA, 32, PATH_B, 0, INFO],
@@ -151,7 +151,7 @@ fn wait_readable(proxy: &mut Proxy, end: Handle) {
     );
 }
 
-fn send(proxy: &mut Proxy, end: Handle, message: &[u8]) -> Result<u64, AxiomError> {
+pub(super) fn send(proxy: &mut Proxy, end: Handle, message: &[u8]) -> Result<u64, AxiomError> {
     proxy.write(DATA, message);
     proxy.post(
         syscall::CHANNEL_SEND,
@@ -160,7 +160,7 @@ fn send(proxy: &mut Proxy, end: Handle, message: &[u8]) -> Result<u64, AxiomErro
     complete(proxy)
 }
 
-fn complete(proxy: &mut Proxy) -> Result<u64, AxiomError> {
+pub(super) fn complete(proxy: &mut Proxy) -> Result<u64, AxiomError> {
     spin_until(|| proxy.is_done());
     proxy.finish()
 }
@@ -833,6 +833,7 @@ pub(super) fn run() {
     native_pair_races(&mut checks);
     channel_wait_races(&mut checks);
     watcher_races(&mut checks);
+    super::local::run(&mut checks);
     thirty_waiters_on_four_cpus(&mut checks);
     multi_object_wake_and_stop(&mut checks);
     checks

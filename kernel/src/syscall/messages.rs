@@ -22,6 +22,12 @@ use crate::objects::{
 };
 use crate::process;
 
+mod local;
+#[cfg(feature = "test-smp-ipc")]
+pub(crate) use local::{
+    Fallback as LocalFallback, commits as local_commits, fallbacks as local_fallbacks,
+};
+
 const SEND: Access = Access::new(abi::ObjectKind::Channel, Rights::WRITE);
 const RECEIVE: Access = Access::new(abi::ObjectKind::Channel, Rights::READ);
 
@@ -114,19 +120,41 @@ pub(super) fn send(
     count: u64,
 ) -> Result<u64, CallError> {
     let handle = user_handle(raw)?;
-    let limits = with_own_handles(caller, |arena, handles| {
-        handles
-            .native(arena, (handle, SEND))
-            .map(|(_, end)| end.limits)
-    })?;
-    if count > u64::from(limits.handles) {
-        return Err(AxiomError::InvalidArgument.into());
+    if local::send((caller, handle), (bytes, length), count) {
+        return Ok(0);
     }
-    let payload = if length == 0 {
-        UserBuffer::<Read>::empty()
+    send_global((caller, handle), (bytes, length), (transfers, count))
+}
+
+fn payload_buffer(
+    (bytes, length): (u64, u64),
+    limits: Limits,
+) -> Result<UserBuffer<Read>, AxiomError> {
+    if length == 0 {
+        Ok(UserBuffer::empty())
     } else {
-        UserBuffer::<Read>::with_limit(bytes, length, u64::from(limits.bytes))?
-    };
+        UserBuffer::with_limit(bytes, length, u64::from(limits.bytes))
+    }
+}
+
+#[inline(never)]
+fn send_global(
+    (caller, handle): (ObjectId, Handle),
+    bytes: (u64, u64),
+    (transfers, count): (u64, u64),
+) -> Result<u64, CallError> {
+    if count != 0 {
+        let limits = with_own_handles(caller, |arena, handles| {
+            handles
+                .native(arena, (handle, SEND))
+                .map(|(_, end)| end.limits)
+        })?;
+        if count > u64::from(limits.handles) {
+            return Err(AxiomError::InvalidArgument.into());
+        }
+        // Payload shape precedes reading the transfer descriptors.
+        payload_buffer(bytes, limits)?;
+    }
     let records =
         UserBuffer::<Read>::new_unless_empty(transfers, count * HandleTransfer::SIZE as u64)?;
     let count = usize::try_from(count).map_err(|_| AxiomError::InvalidArgument)?;
@@ -142,7 +170,7 @@ pub(super) fn send(
     let mut discarded = [None; MESSAGE_HANDLES];
     let outgoing = SendInput {
         handle,
-        payload,
+        bytes,
         requests,
     };
     complete(caller, |round| {
@@ -184,7 +212,7 @@ pub(super) fn read_requests(
 
 struct SendInput<'a> {
     handle: Handle,
-    payload: UserBuffer<Read>,
+    bytes: (u64, u64),
     requests: &'a [Request],
 }
 
@@ -199,8 +227,9 @@ fn send_round(
     ),
 ) -> Result<(), super::user_memory::Stop> {
     let (id, end) = round.handles.native(round.arena, (outgoing.handle, SEND))?;
+    let buffer = payload_buffer(outgoing.bytes, end.limits)?;
     let space = round.memory.lock_space(round.arena)?;
-    let payload = space.check(&outgoing.payload)?;
+    let payload = space.check(&buffer)?;
     let route = Route {
         sender: id,
         peer: end.peer,
@@ -218,9 +247,7 @@ fn send_round(
     // Once IDs are enabled, the prefix decides whether queue room matters.
     // Copy it just once, including for ordinary messages in that state.
     let may_reply = pair.send_may_reply(payload.len())?;
-    let prefix = may_reply
-        .then(|| space.read_prefix(&outgoing.payload))
-        .transpose()?;
+    let prefix = may_reply.then(|| space.read_prefix(&buffer)).transpose()?;
     let reply_id = prefix
         .map(u16::from_le_bytes)
         .filter(|&id| id >= calls::FIRST_ID);
@@ -622,34 +649,69 @@ pub(super) fn move_or_copy(
     }
 }
 
-pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError> {
-    let [raw, bytes, length, handles, count, info] = args;
+pub(super) fn receive(
+    caller: ObjectId,
+    [raw, bytes, length, handles, count, info]: [u64; 6],
+) -> Result<u64, CallError> {
     let handle = user_handle(raw)?;
+    let args = [bytes, length, handles, count, info];
+    if local::receive(caller, handle, args) {
+        return Ok(0);
+    }
+    receive_global(caller, handle, args)
+}
+
+struct ReceiveBuffers {
+    bytes: UserBuffer<Write>,
+    handles: UserBuffer<Write>,
+    info: UserBuffer<Write>,
+}
+
+impl ReceiveBuffers {
+    fn new(
+        [bytes, length, handles, count, info]: [u64; 5],
+        limits: Limits,
+    ) -> Result<Self, AxiomError> {
+        let length = u32::try_from(length)
+            .map_err(|_| AxiomError::InvalidArgument)?
+            .min(limits.bytes);
+        let count = u32::try_from(count)
+            .map_err(|_| AxiomError::InvalidArgument)?
+            .min(limits.handles);
+        let bytes = if length == 0 {
+            UserBuffer::<Write>::empty()
+        } else {
+            UserBuffer::<Write>::with_limit(bytes, u64::from(length), MESSAGE_BYTES as u64)?
+        };
+        let handles = UserBuffer::<Write>::new_unless_empty(
+            handles,
+            u64::from(count) * ReceivedHandle::SIZE as u64,
+        )?;
+        let info = UserBuffer::<Write>::new(info, MessageInfo::SIZE as u64)?;
+        if bytes.overlaps(&handles) || bytes.overlaps(&info) || handles.overlaps(&info) {
+            return Err(AxiomError::InvalidArgument);
+        }
+        Ok(Self {
+            bytes,
+            handles,
+            info,
+        })
+    }
+}
+
+#[inline(never)]
+fn receive_global(caller: ObjectId, handle: Handle, args: [u64; 5]) -> Result<u64, CallError> {
     let limits = with_own_handles(caller, |arena, handles| {
         handles
             .native(arena, (handle, RECEIVE))
             .map(|(_, end)| end.limits)
     })?;
-    let length = u32::try_from(length)
-        .map_err(|_| AxiomError::InvalidArgument)?
-        .min(limits.bytes);
-    let count = u32::try_from(count)
-        .map_err(|_| AxiomError::InvalidArgument)?
-        .min(limits.handles);
-    let bytes = if length == 0 {
-        UserBuffer::<Write>::empty()
-    } else {
-        UserBuffer::<Write>::with_limit(bytes, u64::from(length), MESSAGE_BYTES as u64)?
-    };
-    let handles = UserBuffer::<Write>::new_unless_empty(
+    let ReceiveBuffers {
+        bytes,
         handles,
-        u64::from(count) * ReceivedHandle::SIZE as u64,
-    )?;
-    let info = UserBuffer::<Write>::new(info, MessageInfo::SIZE as u64)?;
-    if bytes.overlaps(&handles) || bytes.overlaps(&info) || handles.overlaps(&info) {
-        return Err(AxiomError::InvalidArgument.into());
-    }
-
+        info,
+    } = ReceiveBuffers::new(args, limits)?;
+    let count = handles.len() / ReceivedHandle::SIZE;
     complete(caller, |round| {
         let (id, end) = round.handles.native(round.arena, (handle, RECEIVE))?;
         let space = round.memory.lock_space(round.arena)?;
@@ -662,7 +724,7 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
         #[cfg(feature = "test-smp-ipc")]
         let ticket = pair.ticket();
         let (length, needed, sender_label) = pair.front_dimensions()?;
-        if length > bytes.len() || needed > count as usize {
+        if length > bytes.len() || needed > count {
             return Err(AxiomError::BufferTooSmall.into());
         }
         round.memory.settled()?;

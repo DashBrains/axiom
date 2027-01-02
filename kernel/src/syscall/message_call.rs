@@ -506,7 +506,11 @@ fn finish(caller: ObjectId, thread: ObjectId) {
         }
     }
     // A release can take long. The reply buffer and its charge do not wait for it.
-    drop(owner);
+    {
+        #[cfg(feature = "job-recount")]
+        let _active = ipc::recount::Activity::enter();
+        drop(owner);
+    }
 
     for reference in references.into_iter().flatten() {
         objects::release_handle(reference);

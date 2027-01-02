@@ -149,8 +149,9 @@ The threads of a process share its address space and handle table. The
 table grows on the kernel heap in slabs of 256, up to a temporary cap of
 1,024 slots per process and per kernel table. Each process lock owns its table
 and admission mark. The root job pays for the stable control and the slabs.
-Every table round still enters under `OBJECTS`. All programs together have
-2,048 objects. A program
+Global table rounds enter under `OBJECTS`. Eligible native byte-only
+channel rounds use the running thread's table under Process and its cached
+binding to acquire Space and Pair. All programs together have 2,048 objects. A program
 creates a thread, starts it with an entry address, a stack, a thread pointer, and two
 arguments, and waits for its end. The program supplies the stack, and its runtime does that
 for threads that run a closure. When the last thread

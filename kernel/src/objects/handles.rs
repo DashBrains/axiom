@@ -322,23 +322,16 @@ impl ProcessHandles {
         (handle, access): (Handle, Access),
     ) -> Result<(ObjectId, BoundEnd<'_>), AxiomError> {
         let object = self.get(handle, access)?;
-        let index = usize::from(handle.index()) % BINDINGS;
-        let slot = self
-            .bindings
-            .get(index)
-            .unwrap_or_else(|| panic!("cache index"));
-        let binding = if let Some(entry) = slot.get()
-            && entry.handle == handle
-            && entry.object == object
-        {
+        let slot = self.binding_slot(handle);
+        let binding = if let Some(binding) = Self::cached_binding(slot, handle, object) {
             #[cfg(debug_assertions)]
             assert!(
-                entry.binding == binding_in(arena, object)?,
+                binding == binding_in(arena, object)?,
                 "stale channel binding"
             );
             #[cfg(feature = "test-msg-call")]
             CACHE_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            entry.binding
+            binding
         } else {
             #[cfg(feature = "test-msg-call")]
             CACHE_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -353,6 +346,37 @@ impl ProcessHandles {
         // SAFETY: the live slot keeps the endpoint alive. Close advances the
         // generation or retires the slot. This borrow excludes table edits.
         Ok((object, unsafe { binding.borrow() }))
+    }
+
+    pub(crate) fn native_cached(
+        &self,
+        (handle, access): (Handle, Access),
+    ) -> Result<Option<BoundEnd<'_>>, AxiomError> {
+        let object = self.get(handle, access)?;
+        let binding = Self::cached_binding(self.binding_slot(handle), handle, object);
+        #[cfg(feature = "test-msg-call")]
+        if binding.is_some() {
+            CACHE_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        // SAFETY: the checked live slot retains the exact endpoint for this table borrow.
+        Ok(binding.map(|binding| unsafe { binding.borrow() }))
+    }
+
+    fn binding_slot(&self, handle: Handle) -> &Cell<Option<CachedBinding>> {
+        let index = usize::from(handle.index()) % BINDINGS;
+        self.bindings
+            .get(index)
+            .unwrap_or_else(|| panic!("cache index"))
+    }
+
+    fn cached_binding(
+        slot: &Cell<Option<CachedBinding>>,
+        handle: Handle,
+        object: ObjectId,
+    ) -> Option<NativeBinding> {
+        slot.get()
+            .filter(|entry| entry.handle == handle && entry.object == object)
+            .map(|entry| entry.binding)
     }
 
     pub(crate) fn publish(&mut self, arena: &mut ObjectArena) {
