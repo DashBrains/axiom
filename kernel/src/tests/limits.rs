@@ -425,7 +425,7 @@ fn arena_growth(c: &mut Checks) {
     });
 
     let slab_hole = block(ObjectArena::SLAB_BYTES).expect("space for exactly one new slab");
-    let heap = Full::new();
+    let heap = Full::new(1);
     assert!(block(CRUMB).is_none(), "no room for a channel queue");
     drop(slab_hole);
     let original_backing = backing();
@@ -1272,24 +1272,26 @@ impl Drop for Crumbs {
 /// The heap has no room for the record of a thread or of a process.
 struct Full {
     tables: Vec<Vec<u8>>,
-    /// Neighbors, in the place of one table. Each one that goes makes the same hole
-    /// larger.
+    /// Neighboring blocks in the space of the freed tables. Releasing one
+    /// grows its hole by one crumb.
     crumbs: Vec<Vec<u8>>,
     _rest: Vec<Vec<u8>>,
     _fixed: memory::FixedHeap,
 }
 
 impl Full {
-    fn new() -> Self {
+    fn new(crumb_tables: usize) -> Self {
         let mut tables = Vec::with_capacity(BOOT_HEAP_BYTES / TABLE);
-        let mut crumbs = Vec::with_capacity(TABLE / CRUMB);
+        let mut crumbs = Vec::with_capacity(crumb_tables * (TABLE / CRUMB));
         let mut rest = Vec::with_capacity(BOOT_HEAP_BYTES / REST);
         take_all(TABLE, &mut tables);
         for bytes in [REST, REST / 3, CRUMB] {
             take_all(bytes, &mut rest);
         }
 
-        drop(tables.pop().expect("a block"));
+        for _ in 0..crumb_tables {
+            drop(tables.pop().expect("a block"));
+        }
         take_all(CRUMB, &mut crumbs);
         Self {
             tables,
@@ -1305,7 +1307,7 @@ impl Full {
 /// table, its stack, and its address space.
 fn no_record(c: &mut Checks) {
     let (mut p, _) = current(&[]);
-    let mut heap = Full::new();
+    let mut heap = Full::new(1);
     let before = resources();
     c.check("a heap without room for its record refuses a thread")
         .equals((p.create_thread(), resources()), (Err(FULL), before));
@@ -1327,7 +1329,7 @@ fn no_record(c: &mut Checks) {
     // Each step has room for less than half a record more than the last one. So the
     // creation stops at each record.
     drop(heap);
-    let mut heap = Full::new();
+    let mut heap = Full::new(2);
     heap.tables.pop().expect("a block");
     let mut refusals = 0;
     loop {

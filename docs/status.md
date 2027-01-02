@@ -1,5 +1,25 @@
 # Axiom status
 
+## M44 object locks, step 6e. Active call record ownership
+
+Complete for the ownership change. The process owns each active call's
+charged allocation beside its reserved reply slots. Pair guards access
+to the call state. The thread keeps a global lookup link. Cleanup
+unlinks the record before freeing its backing and refunding its charge.
+
+`ipc/calls.rs` owns the allocation and guarded access. The process
+control owns the cleanup entries, the syscall detaches before freeing,
+and the job recount walks the Process owners. No dependency was added.
+
+With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `tools/test-serial.sh`
+passed 26 cases in 47 boots per profile, with default debug info and
+with `--release`. `tools/ci.sh checks` passed. A deliberate free of a
+linked record triggered the ownership assertion.
+
+The matched one-vCPU release TCG echo rose from 18,837 to 18,932
+instructions with ten `OBJECTS` holds in each image. Local reply,
+delivery and park are unstarted.
+
 ## M44 object locks, step 6d. Local byte-only channel messages
 
 Complete. A running thread can send ordinary bytes or receive a

@@ -710,8 +710,8 @@ cited below.
   admission mark while holding both. A caller checks the process and scheduler
   marks under the table guard. Close drops the guard before final release.
   The same process guard protects member IDs, live slots, the console claim,
-  and call cleanup with reply reservations. Start adds a live slot and
-  teardown removes it before stack reuse. Handle changes wake live slots
+  and ownership of call allocations with reply reservations. Start adds a
+  live slot and teardown removes it before stack reuse. Handle changes wake live slots
   except word waiters under this guard and the scheduler lock. The waiter
   checks the table after clearing its wake flag (S6). Interrupt handlers,
   kernel exceptions and panic paths take neither lock. `objects` copies
@@ -1255,8 +1255,8 @@ and `handles` QEMU cases check these rules.
 - **J1. The root ledger observes ownership.** Every live arena slot and each
   boxed process, thread, and wait-set record contributes its layout size
   once. A process also contributes the control with its lock, table header,
-  membership and reference counts, and its array of reply reservations.
-  The kernel pays for free and retired arena slots, vacant scheduler slab slots,
+  membership and reference counts, and its array of call owners and reply
+  reservations. The kernel pays for free and retired arena slots, vacant scheduler slab slots,
   and the installed heap backing of the root registry. The ledger also counts the
   kernel stack, scheduler slot, and fault record of each
   thread while it owns them. Each memory object contributes its supplied
@@ -2207,10 +2207,13 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   matching entry at reply arrival, restores the caller's ID for delivery,
   and discards late, second, and unknown replies. The `msg-call` case
   exercises these rules.
-  - The pair lock protects each end's ID table and the active records
-    reached through it. A call records the exact handle used to commit
-    its request. The hold that removes that handle marks its calls under
-    the pair lock. A duplicate or a new generation in the same slot has
+  - The pair lock protects each end's ID table and active call state.
+    The process owns each member's charged allocation and records the
+    exact handle used to commit the request. `OBJECTS` protects the
+    thread's borrow of the allocation. Cleanup clears both lookup paths
+    before freeing the record and refunding its charge. The hold that
+    removes the handle marks its calls under the pair lock. A duplicate
+    or a new generation in the same slot has
     its own identity. Replies check the call's mark. A reply that already
     arrived stays deliverable. A copy involving an active reply takes
     the space lock before the pair lock. A caller that ends cleans up

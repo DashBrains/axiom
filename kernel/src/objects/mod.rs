@@ -26,7 +26,7 @@ use ::wait_set::Watchers;
 use crate::arch::user::UserEntry;
 use crate::console;
 use crate::filesystem;
-use crate::ipc::calls::Active;
+use crate::ipc::calls::CallLink;
 use crate::ipc::{self, DetachedQueue, Endpoint};
 use crate::memory::Pages;
 use crate::process::{self, UserReturn};
@@ -418,7 +418,7 @@ impl ObjectArena {
 }
 
 /// A process's handle table.
-pub(crate) use handles::{HandleControl, HandleState, ProcessHandles, ProcessLocal};
+pub(crate) use handles::{CallCleanup, HandleControl, HandleState, ProcessHandles, ProcessLocal};
 
 /// An open-file description and the thread place that has its turn.
 pub(crate) struct File {
@@ -873,9 +873,8 @@ pub(crate) struct Thread {
     /// Threads that wait for its end.
     pub waiters: WaitList,
     pub watchers: Watchers,
-    /// Reply routing and payload under the pair. The endpoint names this thread.
-    /// The caller's process control owns its cleanup registration.
-    pub reply: Option<Active>,
+    /// Non-owning global lookup link to the process's call registration.
+    pub reply: Option<CallLink>,
     /// Its wait for a word, from the registration until the thread has seen how
     /// the wait ended. A stopped thread has none.
     pub word: Option<WordWait>,
@@ -1227,9 +1226,9 @@ pub(crate) fn take_handle(
     if let Some((_, local)) = owner
         && kind == ObjectKind::Channel
         && rights.contains(Rights::READ)
-        && let Some((pair, _)) = &pair
+        && let Some((pair, _)) = &mut pair
     {
-        ipc::calls::revoke(arena, pair, (local, handle));
+        ipc::calls::revoke(pair, (local, handle));
     }
     let Some((mut pair, peer)) = pair.take() else {
         if let Some((owner, _)) = owner {

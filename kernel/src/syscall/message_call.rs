@@ -19,11 +19,13 @@ use super::user_memory::{
 use super::{user_handle, with_own_handles};
 use crate::ipc::{
     self, Interest, NativeMessage, PairOwner, Payload,
-    calls::{self, Backing, Call, Entries, Phase},
+    calls::{self, Active, Call, Entries, Phase},
 };
 use crate::objects::jobs::{IpcCharge, IpcPayer, IpcRecord, IpcUsage};
 use crate::objects::wait::CallError;
-use crate::objects::{self, ObjectArena, arena_error, drop_reference, wait_set::signal};
+use crate::objects::{
+    self, CallCleanup, ObjectArena, arena_error, drop_reference, wait_set::signal,
+};
 use crate::process::with_handle_state;
 use crate::scheduler::Block;
 
@@ -85,8 +87,8 @@ fn start(
     })
 }
 
-/// Everything after the request is queued. The call belongs to the thread until
-/// [`finish`] takes it back, which also happens if the thread has to stop.
+/// Everything after the request is queued. The process holds the call for this
+/// thread until [`finish`] takes it back, including when the thread has to stop.
 #[inline(never)]
 fn finish_call(
     caller: ObjectId,
@@ -273,15 +275,13 @@ fn request_round(
         round.handles.ensure(round.arena, reply.capacity)?;
     }
 
-    let [backing] = record.as_ref();
-    let call = &backing.call;
     round.arena.retain(end).map_err(arena_error)?;
     if let Err(error) = retain_copies(round.arena, input.requests, carried) {
         drop_reference(round.arena, end);
         return Err(error.into());
     }
 
-    if call.expired() {
+    if calls::expired(input.deadline) {
         for copied in copied_ids(input.requests, carried) {
             drop_reference(round.arena, copied);
         }
@@ -289,17 +289,25 @@ fn request_round(
         return Err(AxiomError::TimedOut.into());
     }
 
-    let cleanup = round.local.reply_slots(thread);
+    let cleanup = round.local.reply_cleanup(thread);
     assert!(cleanup.is_none(), "thread already registered call cleanup");
-    let tokens = cleanup.insert([None; MESSAGE_HANDLES]);
-    let Some(slots) = tokens.get_mut(..call.capacity) else {
+    let cleanup = cleanup.insert(CallCleanup {
+        call: record,
+        slots: [None; MESSAGE_HANDLES],
+    });
+    let Some(slots) = cleanup.slots.get_mut(..reply.capacity) else {
         panic!("validated reply slots exceed the limit");
     };
     assert!(
         round.handles.reserve(slots).is_ok(),
         "validated reply slots did not fit"
     );
-    *prefix = calls::publish(round.arena, (thread, &mut pair), (record, entries)).to_le_bytes();
+    *prefix = calls::publish(
+        round.arena,
+        (thread, &mut pair),
+        (&mut cleanup.call, entries),
+    )
+    .to_le_bytes();
 
     move_or_copy(
         (round.arena, round.handles, (caller, round.local)),
@@ -326,7 +334,7 @@ fn request_round(
 struct RequestDraft {
     entries: Option<IpcRecord<Entries>>,
     payload: Payload,
-    record: IpcRecord<Backing>,
+    record: Active,
 }
 
 #[inline(never)]
@@ -341,7 +349,7 @@ fn stage_request(
         IpcUsage::default()
     };
     let mut reply_usage = Payload::usage(input.reply.bytes.len())?;
-    reply_usage.records = size_of::<Backing>();
+    reply_usage.records = Active::BYTES;
     let [entry_charge, request_charge, reply_charge] = IpcCharge::reserve([
         (IpcPayer::of(arena, route.sender), table),
         (
@@ -373,9 +381,9 @@ fn allocate_reply(
     endpoint: &PairOwner,
     input: &Input<'_>,
     (route, original, charge): (Route, [u8; 2], IpcCharge),
-) -> Result<IpcRecord<Backing>, AxiomError> {
+) -> Result<Active, AxiomError> {
     let payload = Payload::allocate_buffer(input.reply.bytes.len(), &charge)?;
-    Backing::allocate(
+    Active::allocate(
         endpoint,
         (
             input.handle,
@@ -429,7 +437,7 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
     let info = space.check(&output.info)?;
     // The reply arrived in time, so the deadline ends only a wait for a page.
     let copy = space.copy_space(&round.memory.ready_past_deadline()?);
-    let mut call = calls::get_mut(round.arena, thread);
+    let mut call = calls::get(round.arena, thread);
     #[cfg(feature = "test-smp-ipc")]
     let ticket = call.ticket();
     let Phase::Arrived(reply) = &call.phase else {
@@ -453,10 +461,11 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
     let (words, _) = encoded.as_chunks_mut::<{ ReceivedHandle::SIZE }>();
     let slots = round
         .local
-        .reply_slots(thread)
+        .reply_cleanup(thread)
         .as_mut()
         .unwrap_or_else(|| panic!("delivery lost its reservation"));
-    for ((word, transfer), reserved) in words.iter_mut().zip(reply.handles()).zip(slots) {
+    for ((word, transfer), reserved) in words.iter_mut().zip(reply.handles()).zip(&mut slots.slots)
+    {
         let Some(token) = reserved.take() else {
             panic!("reply lost its reserved slot")
         };
@@ -488,9 +497,10 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
 /// a stopped one.
 #[inline(never)]
 fn finish(caller: ObjectId, thread: ObjectId) {
+    let mut references = [None; 1 + MESSAGE_HANDLES];
     let taken = objects::with_objects(|arena, _| {
         with_handle_state(arena, caller, |arena, state| {
-            Ok::<_, AxiomError>(calls::take(arena, thread, state))
+            Ok::<_, AxiomError>(calls::take(arena, state, (thread, &mut references)))
         })
     });
     let Ok(Some(owner)) = taken else {
@@ -498,13 +508,6 @@ fn finish(caller: ObjectId, thread: ObjectId) {
     };
     #[cfg(feature = "test-smp-holds")]
     crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Release);
-    let mut references = [None; 1 + MESSAGE_HANDLES];
-    {
-        let [record] = owner.as_ref();
-        for (place, reference) in references.iter_mut().zip(record.call.references()) {
-            *place = Some(reference);
-        }
-    }
     // A release can take long. The reply buffer and its charge do not wait for it.
     {
         #[cfg(feature = "job-recount")]

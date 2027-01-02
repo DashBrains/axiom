@@ -2,10 +2,13 @@
 
 use abi::channel::{FOREVER, MESSAGE_HANDLES};
 use abi::{AxiomError, Handle, Rights};
+use alloc::alloc::{Layout, dealloc};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
+use core::ptr::NonNull;
 use object_arena::ObjectId;
 
 use super::pair::{Control, Pair, Side};
@@ -133,7 +136,7 @@ impl Reply {
     }
 }
 
-/// The thread owns this object after the request commits. Its endpoint
+/// The process owns this call record after the request commits. Its endpoint
 /// reference keeps the cycle counts valid if its handle is closed or moved.
 pub(crate) struct Call {
     /// Set under the pair when the exact handle leaves the caller's table.
@@ -150,14 +153,14 @@ pub(crate) struct Call {
 
 impl Call {
     pub(crate) fn expired(&self) -> bool {
-        self.expired_at(clock::ticks())
+        expired(self.deadline)
     }
 
     pub(crate) fn expired_at(&self, now: u64) -> bool {
-        self.deadline != FOREVER && now >= self.deadline
+        deadline_passed(self.deadline, now)
     }
 
-    pub(crate) fn references(&self) -> impl Iterator<Item = HandleRef> {
+    fn references(&self) -> impl Iterator<Item = HandleRef> {
         let handles = match &self.phase {
             Phase::Arrived(reply) => reply.handles(),
             Phase::Waiting | Phase::Failed | Phase::Delivered => &[],
@@ -167,68 +170,152 @@ impl Call {
     }
 }
 
-/// A thread keeps the allocation for cleanup. The pair protects its live state.
-#[repr(transparent)]
-pub(crate) struct Active(IpcRecord<Backing>);
-
-pub(crate) struct Backing {
-    control: Control,
-    side: Side,
-    handle: Handle,
-    pub call: Call,
+pub(crate) fn expired(deadline: u64) -> bool {
+    deadline_passed(deadline, clock::ticks())
 }
 
-impl Backing {
+fn deadline_passed(deadline: u64, now: u64) -> bool {
+    deadline != FOREVER && now >= deadline
+}
+
+/// The thread's global lookup link. The process registration owns the record.
+#[derive(PartialEq, Eq)]
+pub(crate) struct CallLink(NonNull<Backing>);
+
+// SAFETY: moving the address grants no access. A live record is borrowed
+// through its owner or through the thread link protected by OBJECTS.
+unsafe impl Send for CallLink {}
+
+/// Owns the stable allocation and returns its charge after the storage is freed.
+pub(crate) struct Active {
+    link: CallLink,
+    _charge: IpcCharge,
+    handle: Handle,
+    linked: bool,
+}
+
+/// # Safety invariant
+///
+/// The draft owns the allocation until commit moves its owner into the
+/// caller's Process registration. OBJECTS protects the thread link and Pair
+/// protects the ID route. A bare link grants no access. Only a guard for this
+/// record's Pair opens the cell, and mutable access borrows that guard mutably.
+/// Cleanup clears the route and thread link before taking the owner. The owner
+/// drops after the borrowing guards end and before the retained end is released.
+struct Backing {
+    control: Control,
+    side: Side,
+    call: UnsafeCell<Call>,
+}
+
+impl Active {
+    pub(crate) const BYTES: usize = size_of::<Backing>();
+
     pub(crate) fn allocate(
         end: &PairOwner,
         (handle, call): (Handle, Call),
         charge: IpcCharge,
-    ) -> Result<IpcRecord<Self>, AxiomError> {
-        IpcRecord::allocate(
-            Self {
+    ) -> Result<Self, AxiomError> {
+        let record = crate::memory::heap::allocate_layout(Layout::new::<Backing>())?.cast();
+        // SAFETY: this uniquely owned allocation has Backing's layout.
+        unsafe {
+            record.write(Backing {
                 control: Arc::clone(&end.control),
                 side: end.side,
-                handle,
-                call,
-            },
-            charge,
-        )
+                call: UnsafeCell::new(call),
+            });
+        }
+        Ok(Self {
+            link: CallLink(record),
+            _charge: charge,
+            handle,
+            linked: false,
+        })
+    }
+
+    fn backing(&self) -> &Backing {
+        // SAFETY: borrowing the owner keeps the initialized allocation alive.
+        unsafe { self.link.0.as_ref() }
+    }
+
+    #[cfg(feature = "job-recount")]
+    pub(crate) fn usage(&self) -> (usize, usize) {
+        (Self::BYTES, self.backing().lock().payload.capacity())
     }
 }
 
-pub(crate) struct Guard<'a, Record> {
-    pair: LockGuard<'a, Pair>,
-    side: Side,
-    record: Record,
+impl Drop for Active {
+    fn drop(&mut self) {
+        assert!(!self.linked, "freed a linked call record");
+        // SAFETY: the owner is unique and no route or borrower remains.
+        unsafe { self.link.0.drop_in_place() };
+        // SAFETY: the value was dropped and its storage has the allocation layout.
+        unsafe { dealloc(self.link.0.cast().as_ptr(), Layout::new::<Backing>()) };
+    }
 }
 
-impl<Record: Deref<Target = Call>> Guard<'_, Record> {
+impl Backing {
+    fn lock(&self) -> Guard<'_> {
+        Guard {
+            pair: self.control.lock(),
+            record: self,
+        }
+    }
+
+    fn check_pair(&self, pair: &LockedEnd<'_>, side: Side) {
+        assert!(
+            core::ptr::eq(Arc::as_ptr(&self.control), pair.control) && self.side == side,
+            "call opened under the wrong pair"
+        );
+    }
+
+    fn read_in<'a>(&'a self, pair: &'a LockedEnd<'_>, side: Side) -> &'a Call {
+        self.check_pair(pair, side);
+        // SAFETY: the matching ticket stays borrowed for this shared view.
+        unsafe { &*self.call.get() }
+    }
+
+    fn write_in<'a>(&'a self, side: Side, pair: &'a mut LockedEnd<'_>) -> &'a mut Call {
+        self.check_pair(pair, side);
+        // SAFETY: the matching ticket is borrowed exclusively for this view.
+        unsafe { &mut *self.call.get() }
+    }
+}
+
+pub(crate) struct Guard<'a> {
+    pair: LockGuard<'a, Pair>,
+    record: &'a Backing,
+}
+
+impl Guard<'_> {
     pub(crate) fn peer_open(&self) -> bool {
-        self.pair.end(self.side.other()).is_open()
+        self.pair.end(self.record.side.other()).is_open()
     }
 
     pub(crate) fn peer_waiters(&mut self) -> &mut WaitList {
         self.pair
-            .end_mut(self.side.other())
+            .end_mut(self.record.side.other())
             .waiters(super::Interest::CallPeer)
     }
 }
 
-impl<Record: Deref<Target = Call>> Deref for Guard<'_, Record> {
+impl Deref for Guard<'_> {
     type Target = Call;
 
     fn deref(&self) -> &Call {
-        &self.record
+        // SAFETY: this guard holds the record's Pair for the borrow.
+        unsafe { &*self.record.call.get() }
     }
 }
 
-impl<Record: DerefMut<Target = Call>> DerefMut for Guard<'_, Record> {
+impl DerefMut for Guard<'_> {
     fn deref_mut(&mut self) -> &mut Call {
-        &mut self.record
+        // SAFETY: this borrow has exclusive use of the record's Pair guard.
+        unsafe { &mut *self.record.call.get() }
     }
 }
 
-impl Guard<'_, &mut Call> {
+impl Guard<'_> {
     #[cfg(feature = "test-smp-ipc")]
     pub(crate) fn ticket(&self) -> u64 {
         self.pair.ticket
@@ -244,53 +331,23 @@ impl Guard<'_, &mut Call> {
     }
 
     pub(crate) fn deliver(&mut self) -> Reply {
-        let Phase::Arrived(reply) = core::mem::replace(&mut self.record.phase, Phase::Delivered)
-        else {
+        let Phase::Arrived(reply) = core::mem::replace(&mut self.phase, Phase::Delivered) else {
             panic!("delivered reply disappeared");
         };
         super::remove_holds(
-            &mut self.pair.end_mut(self.side).carries,
+            &mut self.pair.end_mut(self.record.side).carries,
             count_endpoints(reply.handles()),
         );
         reply
     }
 }
 
-impl Active {
-    fn lock(&self) -> Guard<'_, &Call> {
-        let [record] = self.0.as_ref();
-        Guard {
-            pair: record.control.lock(),
-            side: record.side,
-            record: &record.call,
-        }
-    }
-
-    pub(crate) fn lock_mut(&mut self) -> Guard<'_, &mut Call> {
-        let [record] = self.0.as_mut();
-        Guard {
-            pair: record.control.lock(),
-            side: record.side,
-            record: &mut record.call,
-        }
-    }
-
-    #[cfg(feature = "job-recount")]
-    pub(crate) fn usage(&self) -> (usize, usize) {
-        let call = self.lock();
-        (size_of::<Backing>(), call.payload.capacity())
-    }
-}
-
 pub(crate) fn publish(
     arena: &mut ObjectArena,
     (thread, pair): (ObjectId, &mut LockedEnd<'_>),
-    (mut record, entries): (IpcRecord<Backing>, Option<IpcRecord<Entries>>),
+    (active, entries): (&mut Active, Option<IpcRecord<Entries>>),
 ) -> u16 {
-    let [stored] = record.as_mut();
-    debug_assert!(
-        core::ptr::eq(Arc::as_ptr(&stored.control), pair.control) && stored.side == pair.side
-    );
+    assert!(!active.linked, "call already published");
     let ids = &mut pair.here_mut().calls;
     if let Some(entries) = entries {
         assert!(ids.is_none(), "endpoint already has call IDs");
@@ -301,39 +358,45 @@ pub(crate) fn publish(
     };
     let [ids] = ids.as_mut();
     let id = ids.register(thread);
-    stored.call.id = id;
+    active.backing().write_in(pair.side, pair).id = id;
 
     let Ok(thread) = process::thread_mut(arena, thread) else {
         panic!("committing call lost its thread");
     };
     assert!(thread.reply.is_none(), "thread already owns a reply");
-    thread.reply = Some(Active(record));
+    active.linked = true;
+    thread.reply = Some(CallLink(active.link.0));
     id
 }
 
-pub(crate) fn reply_mut_in<'a>(
-    arena: &'a mut ObjectArena,
-    thread: ObjectId,
-    pair: &'a LockedEnd<'_>,
-) -> &'a mut Call {
-    let active = process::thread_mut(arena, thread)
-        .ok()
-        .and_then(|thread| thread.reply.as_mut())
-        .unwrap_or_else(|| panic!("reply route lost its call"));
-    let [stored] = active.0.as_mut();
-    assert_reply_pair(stored, pair);
-    &mut stored.call
+fn linked(arena: &ObjectArena, thread: ObjectId) -> Option<&Backing> {
+    let link = process::thread_ref(arena, thread).ok()?.reply.as_ref()?;
+    // SAFETY: the arena hold keeps the published link and its owner alive.
+    Some(unsafe { link.0.as_ref() })
 }
 
-fn assert_reply_pair(stored: &Backing, pair: &LockedEnd<'_>) {
-    debug_assert!(
-        core::ptr::eq(Arc::as_ptr(&stored.control), pair.control)
-            && stored.side == pair.side.other()
-    );
+pub(crate) fn reply_in<'a>(
+    arena: &'a ObjectArena,
+    thread: ObjectId,
+    pair: &'a LockedEnd<'_>,
+) -> &'a Call {
+    linked(arena, thread)
+        .unwrap_or_else(|| panic!("reply route lost its call"))
+        .read_in(pair, pair.side.other())
+}
+
+pub(crate) fn reply_mut_in<'a>(
+    arena: &'a ObjectArena,
+    thread: ObjectId,
+    pair: &'a mut LockedEnd<'_>,
+) -> &'a mut Call {
+    linked(arena, thread)
+        .unwrap_or_else(|| panic!("reply route lost its call"))
+        .write_in(pair.side.other(), pair)
 }
 
 pub(crate) fn receive(
-    arena: &mut ObjectArena,
+    arena: &ObjectArena,
     pair: &mut LockedEnd<'_>,
     (id, recipient): (u16, Option<(ObjectId, Phase)>),
 ) {
@@ -348,49 +411,20 @@ pub(crate) fn receive(
 
 /// Revokes the binding of every call on the removed handle while OBJECTS
 /// still protects the caller's table and the calls of its threads.
-pub(crate) fn revoke(
-    arena: &mut ObjectArena,
-    pair: &LockedEnd<'_>,
-    (local, handle): (&ProcessLocal, Handle),
-) {
-    for &thread in local.threads.iter().flatten() {
-        if let Ok(thread) = process::thread_mut(arena, thread)
-            && let Some(active) = &mut thread.reply
-        {
-            let [stored] = active.0.as_mut();
-            if stored.handle == handle {
-                debug_assert!(
-                    core::ptr::eq(Arc::as_ptr(&stored.control), pair.control)
-                        && stored.side == pair.side
-                );
-                stored.call.revoked = true;
-            }
+pub(crate) fn revoke(pair: &mut LockedEnd<'_>, (local, handle): (&ProcessLocal, Handle)) {
+    for active in local.active_calls() {
+        if active.handle == handle {
+            active.backing().write_in(pair.side, pair).revoked = true;
         }
     }
 }
 
-pub(crate) fn get(arena: &ObjectArena, thread: ObjectId) -> Guard<'_, &Call> {
-    let Some(call) = arena
-        .get(thread)
-        .ok()
-        .and_then(|object| object.as_thread().ok())
-        .and_then(|thread| thread.reply.as_ref())
-    else {
-        panic!("thread lost its committed call");
-    };
-    call.lock()
+pub(crate) fn get(arena: &ObjectArena, thread: ObjectId) -> Guard<'_> {
+    get_if_active(arena, thread).unwrap_or_else(|| panic!("thread lost its committed call"))
 }
 
-pub(crate) fn get_mut(arena: &mut ObjectArena, thread: ObjectId) -> Guard<'_, &mut Call> {
-    let Some(call) = arena
-        .get_mut(thread)
-        .ok()
-        .and_then(|object| object.as_thread_mut().ok())
-        .and_then(|thread| thread.reply.as_mut())
-    else {
-        panic!("thread lost its committed call");
-    };
-    call.lock_mut()
+pub(crate) fn get_if_active(arena: &ObjectArena, thread: ObjectId) -> Option<Guard<'_>> {
+    Some(linked(arena, thread)?.lock())
 }
 
 /// Takes the call from its thread, whether it has a reply or not. A reply that
@@ -399,38 +433,54 @@ pub(crate) fn get_mut(arena: &mut ObjectArena, thread: ObjectId) -> Guard<'_, &m
 /// reply count as queued until then.
 pub(crate) fn take(
     arena: &mut ObjectArena,
-    thread_id: ObjectId,
     state: &mut HandleState,
-) -> Option<IpcRecord<Backing>> {
-    let slots = state.local.reply_slots(thread_id).take()?;
-    let thread = arena.get_mut(thread_id).ok()?.as_thread_mut().ok()?;
-    let active = thread.reply.as_ref()?;
+    (thread_id, references): (ObjectId, &mut [Option<HandleRef>; 1 + MESSAGE_HANDLES]),
+) -> Option<Active> {
+    let slot = state.local.reply_cleanup(thread_id);
+    let active = &slot.as_ref()?.call;
+    let thread = process::thread_mut(arena, thread_id)
+        .unwrap_or_else(|_| panic!("call cleanup lost its thread"));
     {
-        let [stored] = active.0.as_ref();
-        let mut pair = stored.control.lock();
-        let call = &stored.call;
+        let mut call = active.backing().lock();
+        let side = call.record.side;
         match &call.phase {
             Phase::Waiting => {
-                if let Some(entries) = &mut pair.end_mut(stored.side).calls {
+                let id = call.id;
+                if let Some(entries) = &mut call.pair.end_mut(side).calls {
                     let [entries] = entries.as_mut();
-                    entries.abandon(call.id, thread_id);
+                    entries.abandon(id, thread_id);
+                    debug_assert_ne!(
+                        entries.thread(id),
+                        Some(thread_id),
+                        "call route still linked"
+                    );
                 }
             }
             Phase::Arrived(reply) => {
                 let count = count_endpoints(reply.handles());
                 if count != 0 {
-                    super::remove_holds(&mut pair.end_mut(stored.side).carries, count);
+                    super::remove_holds(&mut call.pair.end_mut(side).carries, count);
                 }
             }
             Phase::Failed | Phase::Delivered => {}
         }
+        for (place, reference) in references.iter_mut().zip(call.references()) {
+            *place = Some(reference);
+        }
+        assert!(
+            thread.reply.take().is_some_and(|link| link == active.link),
+            "lost the call link"
+        );
     }
-    let Active(record) = thread.reply.take()?;
+    let mut cleanup = slot
+        .take()
+        .unwrap_or_else(|| panic!("call cleanup disappeared"));
+    cleanup.call.linked = false;
 
-    for token in slots.into_iter().flatten() {
+    for token in cleanup.slots.into_iter().flatten() {
         state.handles.cancel_reserved(token);
     }
-    Some(record)
+    Some(cleanup.call)
 }
 
 /// The endpoints in a reply that is delivered are in the table of the caller now.
@@ -444,18 +494,16 @@ pub(crate) fn leave_reply(arena: &mut ObjectArena, reply: &Reply) {
 
 #[cfg(feature = "test-msg-call")]
 pub(crate) fn replace_test_handle(
-    arena: &mut ObjectArena,
+    local: &mut ProcessLocal,
     (thread, handle): (ObjectId, Handle),
     pair: &LockedEnd<'_>,
 ) {
-    let active = process::thread_mut(arena, thread)
-        .ok()
-        .and_then(|thread| thread.reply.as_mut())
+    let cleanup = local
+        .reply_cleanup(thread)
+        .as_mut()
         .unwrap_or_else(|| panic!("the fixture needs a committed call"));
-    let [record] = active.0.as_mut();
-    assert!(core::ptr::eq(Arc::as_ptr(&record.control), pair.control));
-    assert!(record.side == pair.side);
-    record.handle = handle;
+    cleanup.call.backing().check_pair(pair, pair.side);
+    cleanup.call.handle = handle;
 }
 
 pub(crate) fn wake(arena: &ObjectArena, thread: ObjectId) {
