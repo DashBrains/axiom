@@ -110,10 +110,7 @@ impl World {
     }
 
     fn watched(&mut self, object: ObjectId) -> usize {
-        [OWNER, OTHER]
-            .map(|owner| count(self, owner, object))
-            .iter()
-            .sum()
+        count(self, OWNER, object).total
     }
 }
 
@@ -330,8 +327,14 @@ fn an_entry_goes_with_its_handle_and_its_owner() {
     let gone = [reading(1), reading(1)].map(|watch| world.add(SET, watch).expect("room"));
     let stays = world.add(SET, second_handle).expect("room");
     let others = world.add(other_set, reading(1)).expect("room");
-    assert_eq!(count(&mut world, OWNER, object(1)), 3);
-    assert_eq!(count(&mut world, OTHER, object(1)), 1);
+    assert_eq!(
+        count(&mut world, OWNER, object(1)),
+        WatcherCount { owner: 3, total: 4 }
+    );
+    assert_eq!(
+        count(&mut world, OTHER, object(1)),
+        WatcherCount { owner: 1, total: 4 }
+    );
 
     forget(&mut world, OWNER, (Handle::from_raw(1), object(1)));
     assert!(gone.iter().all(|&n| world.set(SET).source(n).is_none()));
@@ -611,7 +614,7 @@ fn run(mut state: u64) {
                     .flat_map(|model| &model.entries)
                     .filter(|(_, watch)| watch.object == object(number))
                     .count();
-                assert_eq!(count(&mut world, owner, object(number)), expected);
+                assert_eq!(count(&mut world, owner, object(number)).owner, expected);
             }
         }
     }
@@ -664,4 +667,34 @@ fn backing_sizes_match_prepaid_capacity_through_close() {
         assert_eq!(world.set(SET).backing_sizes(), expected);
         assert_eq!(world.set(SET).source(entry), None);
     }
+}
+
+#[test]
+fn count_tracks_total_across_owners_paused_and_closed() {
+    let mut world = World::with_set(4);
+    let target = object(1);
+    let paused = Watch {
+        conditions: None,
+        ..reading(1)
+    };
+    for index in 0..(MAX_OBJECT_WATCHERS / 4) {
+        let set_id = ObjectId::from_raw(10 + u32::try_from(index).unwrap());
+        let owner = ObjectId::from_raw(500 + u32::try_from(index).unwrap());
+        world.make((set_id, owner), 4);
+        for slot in 0..4 {
+            let watch = if slot == 0 { paused } else { reading(1) };
+            assert!(world.add(set_id, watch).is_some());
+        }
+        if index == 0 {
+            world.set(set_id).close();
+        }
+    }
+    let fresh = ObjectId::from_raw(999);
+    assert_eq!(
+        count(&mut world, fresh, target),
+        WatcherCount {
+            owner: 0,
+            total: MAX_OBJECT_WATCHERS
+        }
+    );
 }

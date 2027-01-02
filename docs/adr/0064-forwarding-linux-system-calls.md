@@ -482,7 +482,7 @@ emulator and host. The KVM gate calls for larger batches, per-CPU queue
 delay and a native Linux comparison on the same performance host.
 
 The x86-64 limits are 32 user stack slots of 16 KiB each, at most 264 bytes
-per stop record, 16 threads per process, 32 unsettled processes,
+per stop record, 16 threads per process, 128 address spaces,
 1,024 handles per process ([ADR 0068](0068-growing-handle-tables.md)),
 2,048 object slots ([ADR 0067](0067-root-job-accounting.md)), 1,024
 ranges per address space. Wait sets allow

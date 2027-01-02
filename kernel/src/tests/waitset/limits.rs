@@ -16,6 +16,7 @@ const FULL: AxiomError = AxiomError::OutOfMemory;
 
 pub(super) fn each(c: &mut Checks) {
     of_an_object(c);
+    of_one_object_across_processes(c);
     of_a_set(c);
     of_the_tables(c);
     of_all(c);
@@ -68,6 +69,92 @@ fn of_an_object(c: &mut Checks) {
             (same, entries(id(p), &target), entries(id(second), &target)),
             (true, 2, 4),
         );
+}
+
+/// 128 watchers across 32 processes cap one object; a 33rd process gets OutOfMemory.
+fn of_one_object_across_processes(c: &mut Checks) {
+    use abi::process::{Name, ProcessRequest};
+    use abi::{ObjectKind, Rights};
+    use handle_table::Access;
+    use wait_set::{MAX_OBJECT_WATCHERS, Watch};
+
+    use crate::objects::{self, wait_set as sets};
+    use crate::process::{self, EmptyProcess};
+
+    let (target, _) = current(&[]);
+    let target_id = id(&target);
+    let (mut watcher, _) = current(&[]);
+    let h = hold(&watcher, &target);
+    let set = new_set(&mut watcher, 4);
+
+    let request = ProcessRequest {
+        job: 0,
+        fault_port: 0,
+        version: abi::version::CURRENT,
+        flags: 0,
+        name: Name::EMPTY,
+    };
+    let mut owners = Vec::with_capacity(MAX_OBJECT_WATCHERS / 4);
+    let mut first_entry = None;
+    for _ in 0..(MAX_OBJECT_WATCHERS / 4) {
+        let mut draft = EmptyProcess::new(request).expect("empty watcher owner");
+        let created = objects::with_objects(|arena, kernel| {
+            EmptyProcess::ensure_room(arena, kernel).expect("kernel handles");
+            let created = draft.publish((arena, kernel), None);
+            let (_, _, owner_id) = kernel.resolve(created.process).expect("owner");
+            let (set_id, watch_handle) =
+                process::with_handles(arena, owner_id, |arena, handles| {
+                    arena.retain(target_id).expect("retain target");
+                    let watch_handle = handles
+                        .insert(Access::new(ObjectKind::Process, Rights::READ), target_id)
+                        .expect("insert watched handle");
+                    let set_handle = sets::create(arena, handles, (owner_id, 4)).expect("set");
+                    let (_, _, set_id) = handles.resolve(set_handle).expect("set id");
+                    Ok::<_, AxiomError>((set_id, watch_handle))
+                })
+                .expect("prepare owner set");
+            let watch = Watch {
+                object: target_id,
+                handle: watch_handle,
+                key: 0,
+                conditions: Some(SETTLED),
+                is_once: false,
+                is_polled: false,
+            };
+            for _ in 0..4 {
+                let number = sets::add(arena, set_id, (watch, false)).expect("add watcher");
+                if first_entry.is_none() {
+                    first_entry = Some((set_id, number));
+                }
+            }
+            created
+        });
+        owners.push(created);
+    }
+
+    c.check("the 129th watcher on one object returns OutOfMemory across processes")
+        .equals(
+            (
+                try_add(&mut watcher, set, entry(h, 0, SETTLED)),
+                try_add(&mut watcher, set, paused(entry(h, 0, SETTLED))),
+            ),
+            (Err(FULL), Err(FULL)),
+        );
+
+    let (first_set, first_number) = first_entry.expect("first watcher");
+    objects::with_objects(|arena, _| {
+        assert!(sets::remove(arena, (first_set, first_number)));
+    });
+    c.check("removing one watcher opens room for one more up to 128")
+        .equals(
+            [(); 2].map(|()| try_add(&mut watcher, set, entry(h, 0, SETTLED)).is_ok()),
+            [true, false],
+        );
+
+    for owner in owners {
+        objects::close_kernel_handle(owner.process).expect("close watcher owner");
+        objects::close_kernel_handle(owner.address_space).expect("close watcher space");
+    }
 }
 
 /// A set has room for its capacity.

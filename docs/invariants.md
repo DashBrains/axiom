@@ -1660,13 +1660,13 @@ rules.
   thread) between holds; foreign walks, drains, counts, and `is_empty` skip
   markers, while `Drop` requires no markers to remain.
   Live threads of a process are derived as generational `ThreadPlace` values
-  from `ProcessLocal::threads` (at most 16 members), and kernel stack
-  allocation uses its own 32-bit `StackMask` in `process/usermode.rs`.
-  Up to 32 processes can be created, running, or ending. `process_create` and
-  `spawn` charge the same count in the hold that publishes a process. Settlement
-  returns the place even if a handle keeps the exit record. Freeing a root before
-  settlement does not return the place. The `delegate-negative` case checks
-  both creation paths against the limit.
+  from `ProcessLocal::threads` (at most 16 members). Processes are no longer
+  capped at 32 unsettled places: live and unsettled processes with address spaces
+  are bounded by the 128-root registry (`MAX_ADDRESS_SPACES = 128`), started
+  threads by `KERNEL_STACK_SLOTS` (32 until later pieces), and settled processes
+  kept alive by handles by the 2,048-object arena (`OBJECT_LIMIT = 2,048`). The
+  `delegate-negative` case checks both `process_create` and `spawn` against the
+  128-root limit.
 - **W1. A wait for a word compares and registers in one hold of `OBJECTS`, and a wake
   chooses from the waiters present at its first hold in bounded parts.** (`objects::word`, `syscall::atomic`)
   - The hold that finds the expected value in the word registers the thread. So a
@@ -1748,9 +1748,12 @@ rules.
     parks until the first one at the latest. An add or a change that makes the first
     deadline earlier wakes the threads of the set. Nothing else makes it earlier while a
     thread is parked before it. So the interrupt handler does nothing for a timer.
-  - One object has at most 128 entries, 4 for each of 32 processes, and a change walks
-    all of them. A process with entries still holds one of the 32 unsettled places.
-    The reaper takes apart its sets before it frees that root (O7).
+  - One object has at most 128 wait-set entries across all processes
+    (`wait_set::MAX_OBJECT_WATCHERS = 128`, including paused and closed entries),
+    checked in the counting pass of `wait_set_add` and returning `OutOfMemory`
+    when full. A change walks at most 128 entries regardless of the number of
+    processes. The `waitset` case checks the 129th watcher refusal across 32
+    processes.
 - **W4. A wait on a set looks only at entries on the ready list, at timers that are due,
   and at the network device.**
   - A round first moves the entries whose interrupts have a bit set to the back of the ready list.

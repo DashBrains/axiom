@@ -429,6 +429,7 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
         .flatten()
         .map(|queue| queue.chain_backing().2)
         .sum();
+    let _stacks = usermode::RecountQuiet::close();
     crate::ipc::recount::with_quiet(known_queues, |arena, kernel| {
         let occupied = arena.objects.live() + arena.objects.reserved_slots();
         let vacant = (arena.objects.capacity() - occupied) * ObjectArena::SLOT_BYTES;

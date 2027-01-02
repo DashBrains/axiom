@@ -86,7 +86,6 @@ struct HeldResources {
     counts: Counts,
     heap: usize,
     free_handles: usize,
-    process_places: usize,
     registrations: u32,
 }
 
@@ -105,7 +104,6 @@ fn held(p: &Proxy) -> HeldResources {
         counts,
         heap,
         free_handles,
-        process_places: process::unsettled_for_test(),
         registrations: registrations(),
     }
 }
@@ -843,12 +841,12 @@ fn process_limit(c: &mut Checks) {
             u64::from(Rights::READ.bits()),
         )
         .expect("program file");
-    let children: Vec<_> = (0..31)
+    let children: Vec<_> = (0..crate::memory::MAX_ADDRESS_SPACES - 1)
         .map(|_| create(&mut p, REQUEST).expect("room for a created process"))
         .collect();
     let child = *children.last().expect("a child");
     let id = behind(&p, child.process);
-    c.check("31 created processes and their creator exhaust both paths")
+    c.check("127 created processes and their creator exhaust address-space roots")
         .equals(
             (create(&mut p, REQUEST), p.spawn(file, &[], b"")),
             (Err(FULL), Err(FULL)),
@@ -863,31 +861,21 @@ fn process_limit(c: &mut Checks) {
     while objects::with_objects(|arena, _| process::address_space_id(arena, id).is_ok()) {
         reaper::run_one_step();
     }
-    p.write(PATH_A, &REQUEST.encode());
-    p.post(syscall::PROCESS_CREATE, [PATH_A, PATH_B, 0, 0, 0]);
-    assert!(
-        turns_until(|| p.is_done()),
-        "create completes without the reaper"
-    );
-    c.check("a released root does not count as a settled process")
-        .equals(p.finish(), Err(FULL));
-
-    p.post(syscall::SPAWN, [raw(file), 0, 0, 0, 0]);
-    assert!(
-        turns_until(|| p.is_done()),
-        "spawn refuses the last place without the reaper"
-    );
-    c.check("spawn refuses a free root while the process is unsettled")
-        .equals(p.finish(), Err(FULL));
+    let another = create(&mut p, REQUEST);
+    c.check("a released root frees room for a new process before settlement")
+        .equals(another.is_ok(), true);
+    let another = another.expect("new process");
+    c.check("and the 128th root still refuses spawn while full")
+        .equals(p.spawn(file, &[], b""), Err(FULL));
 
     reaper::run_one_step();
     c.check("the settled result exists while its handle remains")
         .equals(exit_info(&mut p, child.process), Ok(ExitInfo::Ended));
-    let another = create(&mut p, REQUEST).expect("new room");
-    p.close(another.process).expect("free its place");
+    p.close(another.process).expect("free its root");
+    p.close(another.address_space).expect("close space");
     let spawned = p
         .spawn(file, &[], b"")
-        .expect("spawn uses the released place");
+        .expect("spawn uses the released root");
     p.close(spawned).expect("close spawned process");
 }
 

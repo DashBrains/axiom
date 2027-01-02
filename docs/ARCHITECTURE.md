@@ -169,8 +169,8 @@ limits the rights of threads made with it. Another process can create a thread o
 before the first start for a native target, or while the target runs if it is foreign. ABI 1.21 adds `process_install`, which uses `WRITE` on a stopped native
 target to install a batch of up to eight handles in one hold before the first start,
 and refuses a foreign target with `Unsupported`.
-The limit of 32 processes includes created and ended processes
-until they settle. `spawn` shares this limit and gives its caller a read-only process handle.
+At most 128 processes have an address space, which includes created and ended processes
+until their address space is gone. `spawn` shares this limit and gives its caller a read-only process handle.
 [Delegated process control](adr/0063-delegated-process-control.md)
 
 The end of a process marks its threads and its address space. Each marked thread

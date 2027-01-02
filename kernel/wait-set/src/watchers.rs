@@ -8,6 +8,17 @@ use crate::Store;
 use crate::set::{Entry, Form, List, Place, Queue, Set, Watch, Watched};
 use crate::timer::Timer;
 
+/// Maximum wait-set entries watching one object across all processes (including
+/// paused and closed entries), preserving bounded `signal`, `count`, and `forget`.
+pub const MAX_OBJECT_WATCHERS: usize = 128;
+
+/// Entry counts observed while walking one object's watcher list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatcherCount {
+    pub owner: usize,
+    pub total: usize,
+}
+
 /// An entry, from outside its set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Link {
@@ -233,15 +244,15 @@ pub fn forget<S: Store>(store: &mut S, owner: ObjectId, (handle, object): (Handl
     });
 }
 
-/// How many entries the sets of the process `owner` have for `object`.
-///
-/// It visits every entry that watches the object.
-pub fn count<S: Store>(store: &mut S, owner: ObjectId, object: ObjectId) -> usize {
-    let mut count = 0;
+/// Counts entries of `owner` and all entries watching `object` (including
+/// paused and closed sets) in one walk.
+pub fn count<S: Store>(store: &mut S, owner: ObjectId, object: ObjectId) -> WatcherCount {
+    let mut counts = WatcherCount { owner: 0, total: 0 };
     walk(store, object, |store, link| {
-        count += usize::from(store.set(link.set).owner() == owner);
+        counts.owner += usize::from(store.set(link.set).owner() == owner);
+        counts.total += 1;
     });
-    count
+    counts
 }
 
 /// One of `conditions` of `object` can have become true. Puts the entries that watch

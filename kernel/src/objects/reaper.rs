@@ -701,7 +701,6 @@ fn settle(arena: &mut ObjectArena, id: ObjectId) {
     ending.teardown.stage = Stage::Settled;
     let server = ending.teardown.served_by;
     let has_drops = ending.teardown.drops != 0;
-    process::settled();
     #[cfg(feature = "test-smp-unmap")]
     crate::tests::smp_unmap::confirmation::settled_process();
     conditions::changed(arena, id, Conditions::SETTLED);
