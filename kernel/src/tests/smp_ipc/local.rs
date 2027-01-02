@@ -121,6 +121,49 @@ fn parallel_pairs(checks: &mut Checks) {
     checks.pass("a disjoint pair sends and receives while another pair and OBJECTS are held");
 }
 
+fn native_waits(checks: &mut Checks) {
+    let ((mut waiter, _), _waiter_cpu) = Proxy::on_cpu(cpu(1), &[]);
+    let ((mut peer, _), _peer_cpu) = Proxy::on_cpu(cpu(2), &[]);
+    let (here, there) = connect(&mut waiter, &mut peer);
+    let _writer = duplicate_writer(&mut peer, there);
+    warm((&mut peer, there), (&mut waiter, here));
+    let slot = waiter.slot();
+    let mask = Conditions::READABLE | Conditions::CLOSED;
+    peer.write(DATA, b"w");
+    for _ in 0..2 {
+        objects::with_objects(|_, _| {
+            waiter.post(syscall::OBJECT_WAIT, wait_args(here, mask, FOREVER));
+            spin_until(|| super::is_parked(slot));
+            peer.post(syscall::CHANNEL_SEND, tx(there));
+            spin_until(|| waiter.is_done());
+        });
+        assert_eq!(
+            complete(&mut waiter),
+            Ok(Conditions::READABLE.bits().into())
+        );
+        assert_eq!(complete(&mut peer), Ok(0));
+        receive(&mut waiter, here);
+    }
+    peer.close(there).expect("lose only the peer reader");
+    objects::with_objects(|_, _| {
+        waiter.post(syscall::OBJECT_WAIT, wait_args(here, mask, 0));
+        spin_until(|| waiter.is_done());
+    });
+    checks
+        .check("both links can be reused and a lost reader wins over the deadline")
+        .equals(complete(&mut waiter), Ok(Conditions::CLOSED.bits().into()));
+
+    let (here, there) = connect(&mut waiter, &mut peer);
+    let (mut sibling, _sibling_cpu) = waiter.sibling_on_cpu(cpu(3));
+    warm((&mut peer, there), (&mut waiter, here));
+    waiter.post(syscall::OBJECT_WAIT, wait_args(here, mask, FOREVER));
+    spin_until(|| super::is_parked(slot));
+    assert_eq!(sibling.call(syscall::CLOSE, [raw(here), 0, 0, 0, 0]), Ok(0));
+    checks
+        .check("revocation withdraws the links of a local wait")
+        .equals(complete(&mut waiter), Err(AxiomError::InvalidHandle));
+}
+
 fn local_room_wake(checks: &mut Checks) {
     let ((mut reader, _), _reader_cpu) = Proxy::on_cpu(cpu(1), &[]);
     let ((mut writer, _), _writer_cpu) = Proxy::on_cpu(cpu(2), &[]);
@@ -479,6 +522,7 @@ fn unmap_and_watch(checks: &mut Checks) {
 
 pub(super) fn run(checks: &mut Checks) {
     parallel_pairs(checks);
+    native_waits(checks);
     local_room_wake(checks);
     parallel_replies(checks);
     same_process_races(checks);

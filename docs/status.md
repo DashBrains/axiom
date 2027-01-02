@@ -1,5 +1,23 @@
 # Axiom status
 
+## M44 object locks, step 6f. Local native object waits
+
+Complete. A cached, unwatched native end checks readiness and registers
+under Process and Pair. A combined readable and peer wait uses two
+links. Resume withdraws them under Pair, or through the original
+generational endpoint IDs after a lost binding. Other object waits
+continue under `OBJECTS`. The syscall returns readiness bits in a
+register. ADR 0071 and the invariants record the lock and wake rules.
+
+With port 50331 and `CARGO_INCREMENTAL=0`, `tools/test-serial.sh`
+passed 20 default-debug cases in 32 QEMU boots and 18 release cases in
+21 boots. `tools/ci.sh checks` passed. All three deliberate faults in
+Pair registration, link withdrawal and peer-loss readiness were caught.
+
+The matched one-vCPU release TCG echo fell from 16,104 to 15,144
+instructions and from six to four `OBJECTS` holds. The two server wait
+rounds account for the removed holds.
+
 ## M44 object locks, step 6e. Local replies, delivery and parks
 
 Complete. A native reply with no transfers can publish to a waiting

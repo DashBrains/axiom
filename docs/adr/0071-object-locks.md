@@ -201,10 +201,13 @@ Keep the call start global. A refusal or a page wait continues the
 committed call globally through delivery. Keep deadline, cancellation
 and marked-thread cleanup rules.
 
-A wait rechecks authority and readiness under the same owners that
-register it. Losing the exact handle invalidates its registrations and
-wakes the waiter. Resume through a live supplier or consume the detached
-registration result. Cleanup that needs a bare ID starts under `OBJECTS`.
+A native `object_wait` can check readiness and link under Process and
+Pair. It returns bits in a register. It uses one link at its own end for
+readability and one at its peer for room or reader loss. Resume rechecks
+the full handle and unlinks under Pair. Losing the handle wakes the
+waiter. If the cached binding is unavailable, withdraw the saved links
+under `OBJECTS` using their generational endpoint IDs. Watched pairs
+and other object kinds use the global wait through return.
 
 ## Rights withdrawal
 
