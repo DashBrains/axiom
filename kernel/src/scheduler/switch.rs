@@ -64,7 +64,7 @@ pub(super) fn choose(leave: Leave) -> Option<Switch> {
         Leave::Parks(block) => {
             let slot = from_slot?;
             let inner = scheduler.slot_inner_mut(slot);
-            if inner.is_over(block) {
+            if inner.is_over(slot, block) {
                 return None;
             }
             inner.state = ThreadState::Blocked(block);
@@ -264,9 +264,10 @@ pub(super) fn finish() {
         if left == ThreadPlace::KERNEL {
             Left::Nothing
         } else {
-            let state = scheduler
-                .inner_for_place_mut(left)
-                .map(|slot| (slot.state, slot.can_run()));
+            let state = scheduler.slot_for_place(left).map(|slot| {
+                let inner = scheduler.slot_inner_mut(slot);
+                (inner.state, inner.can_run(slot))
+            });
             let node = super::Scheduler::node_of(left);
             match state {
                 Some((ThreadState::Stopped(_), _)) => {

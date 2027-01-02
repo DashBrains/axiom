@@ -67,8 +67,8 @@ pub(super) fn start(
     };
     let owner = bound.pin_local();
     let request_bytes = space.check(&request.bytes)?;
-    space.check(&reply.bytes)?;
-    space.check(&reply.info)?;
+    space.validate_deferred(&reply.bytes)?;
+    space.validate_deferred(&reply.info)?;
     let present = memory.pages_present().ok_or(Fallback::Pages)?;
 
     let mut pair = owner.lock();

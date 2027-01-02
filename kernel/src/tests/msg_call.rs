@@ -10,6 +10,7 @@ use abi::channel::{CallRequest, FOREVER, MessageInfo, QUEUE_MESSAGES, ReceivedHa
 use abi::process::{Name, ProcessCreated, ProcessRequest};
 use abi::{AxiomError, Handle, syscall, user, version};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use object_arena::{ArenaError, ObjectId};
 
 use crate::arch::paging::PageChange;
@@ -39,6 +40,11 @@ const BUSY: AxiomError = AxiomError::Busy;
 const REPLY: u32 = 32;
 /// Ticks until a check gives up.
 const PATIENCE: u64 = 2_000;
+static LOCAL_STARTS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn record_local_start() {
+    LOCAL_STARTS.fetch_add(1, Relaxed);
+}
 
 pub(super) fn run() {
     let mut c = Checks::new("msg-call");
@@ -201,6 +207,21 @@ fn idle_reference_on_end(c: &mut Checks) {
     send(&mut b, right, &wire, &[]).expect("reply before process end");
     assert_eq!(complete(&mut a), Ok(0));
     assert_eq!(references(end), Ok(2));
+    let peer = endpoint_id(&b, right);
+    a.post(syscall::EXIT, [0; 5]);
+    let latest = clock::ticks() + PATIENCE;
+    while objects::with_objects(|arena, _| {
+        ipc::peer_has_reader(arena, ipc::endpoint(arena, peer).expect("peer end"))
+    }) {
+        assert!(clock::ticks() < latest, "rights were not withdrawn");
+        scheduler::yield_now();
+        objects::reaper::run_one_step();
+    }
+    assert_eq!(
+        references(end),
+        Ok(1),
+        "only the handle remains after rights withdrawal"
+    );
     drop(a);
     c.check("process end drops the spare as it withdraws the handle's rights")
         .equals(
@@ -237,6 +258,33 @@ fn warm_call_start(c: &mut Checks) {
             (Err(TIMED_OUT), Err(BUSY), 0, before),
         );
     assert_recount(PrivateBacking::default());
+
+    let space = a.space();
+    space.change(OUTPUT, PageChange::Leave);
+    let starts = LOCAL_STARTS.load(Relaxed);
+    let input = args(
+        &mut a,
+        left,
+        (
+            CallRequest {
+                info: OUTPUT + 128,
+                ..shape()
+            },
+            FOREVER,
+        ),
+    );
+    a.post(syscall::CHANNEL_CALL, input);
+    park(&a, Block::Message { deadline: FOREVER });
+    assert_eq!(
+        LOCAL_STARTS.load(Relaxed),
+        starts + 1,
+        "absent reply pages allow a local start"
+    );
+    let wire = request(&mut b, right);
+    send(&mut b, right, &wire, &[]).expect("reply");
+    park(&a, Block::Page);
+    space.change(OUTPUT, PageChange::Arrive);
+    assert_eq!(complete(&mut a), Ok(0));
 
     post(&mut a, left, FOREVER);
     park(&a, Block::Message { deadline: FOREVER });
