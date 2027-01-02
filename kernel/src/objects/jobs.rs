@@ -1090,6 +1090,25 @@ fn recount_job_tree(
 ) -> Totals {
     use alloc::vec::Vec;
 
+    if arena.job.child_jobs == 0 && children.is_empty() && extra.is_empty() {
+        assert!(
+            arena.iter().all(|(_, o)| !matches!(o, Object::Job(_))),
+            "uncounted child job in arena"
+        );
+        assert_eq!(
+            (arena.job.totals, ipc_usage(), 0, arena.job.processes),
+            (root_own, root_ipc, 0, root_procs)
+        );
+        let committed = root_own
+            .committed
+            .checked_add(Usage::memory(root_ipc.payload + root_ipc.records))
+            .unwrap_or_else(|| panic!("fits"));
+        return Totals {
+            reserved: root_own.reserved,
+            committed,
+        };
+    }
+
     #[derive(Default)]
     struct Row {
         id: JobId,

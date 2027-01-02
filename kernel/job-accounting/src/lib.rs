@@ -144,26 +144,47 @@ pub fn reserve<S: JobStore, const N: usize>(
     store: &mut S,
     requests: [Request<S::Id>; N],
 ) -> Option<Reserved<S::Id, N>> {
-    let mut updates = [[None; MAX_LEVELS]; N];
+    let mut updates = [[None::<(S::Id, Totals)>; MAX_LEVELS]; N];
     for request in requests {
-        walk(store, request.payer, |store, id| {
-            let entry = updates
-                .iter_mut()
-                .flatten()
-                .find(|entry| entry.as_ref().is_none_or(|(job, _)| *job == id))?;
-            let (_, projected) = match *entry {
-                Some(update) => update,
-                None => (id, *store.totals(id)?),
-            };
-            *entry = Some((id, projected.with_reservation(request.usage)?));
-            Some(())
-        })?;
+        let mut current = Some(request.payer);
+        let mut depth = 0;
+        while let Some(id) = current {
+            if depth == MAX_LEVELS {
+                return None;
+            }
+            let parent = store.parent(id)?;
+            'slot: {
+                for row in &mut updates {
+                    for slot in row {
+                        match *slot {
+                            Some((job, totals)) if job == id => {
+                                *slot = Some((id, totals.with_reservation(request.usage)?));
+                                break 'slot;
+                            }
+                            None => {
+                                let totals = *store.totals(id)?;
+                                *slot = Some((id, totals.with_reservation(request.usage)?));
+                                break 'slot;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+                return None;
+            }
+            current = parent;
+            depth += 1;
+        }
     }
 
-    for (id, totals) in updates.into_iter().flatten().flatten() {
-        *store
-            .totals(id)
-            .unwrap_or_else(|| panic!("a preflighted job disappeared")) = totals;
+    for row in &updates {
+        for slot in row {
+            if let Some((id, totals)) = *slot {
+                *store
+                    .totals(id)
+                    .unwrap_or_else(|| panic!("a preflighted job disappeared")) = totals;
+            }
+        }
     }
     Some(Reserved(requests))
 }
