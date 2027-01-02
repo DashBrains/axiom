@@ -185,8 +185,10 @@ at the mark, one hold does this, in this order:
 6. Register the thread under its key.
 
 Then it parks without the lock. The program that wakes stores the new value first and calls
-`atomic_wake` second, which finds and chooses the waiting threads in one hold. The two holds cannot
-overlap, so there are two cases:
+`atomic_wake` second. A wake works through the waiters that were present at its first hold, in
+bounded parts, oldest first, so no hold grows with the number of threads (W1 says the mechanism).
+The first hold of the wake and the registration hold of a wait cannot overlap, so there are two
+cases:
 
 - **The wake came first.** Its hold released the lock after the store, and step 3 runs after taking
   the same lock. So the load sees the store or a later one, on any CPU and any architecture. The

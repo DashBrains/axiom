@@ -178,6 +178,7 @@ impl Wait {
                 key,
                 space,
                 address,
+                order: 0,
                 space_link,
                 object_link,
                 end: None,
@@ -258,8 +259,9 @@ impl Wait {
         &mut self,
         round: impl FnOnce(&mut ObjectArena, &mut Self) -> Result<R, Pause>,
     ) -> Result<Result<R, Pause>, CallError> {
-        with_objects(|arena, _| {
-            self.resume(arena)?;
+        let mut pass_on = None;
+        let result = with_objects(|arena, _| {
+            self.resume(arena, &mut pass_on)?;
 
             scheduler::clear_wake();
             let outcome = round(arena, self);
@@ -267,18 +269,26 @@ impl Wait {
                 self.withdraw(arena);
             }
             Ok(outcome)
-        })
+        });
+        if let Some(key) = pass_on {
+            word::wake_unmarked(key, 1);
+        }
+        result
     }
 
     /// Ends the last park: removes the registrations, looks for the mark, and
     /// notes how a wait for a page or a word ended.
-    fn resume(&mut self, arena: &mut ObjectArena) -> Result<(), CallError> {
+    fn resume(
+        &mut self,
+        arena: &mut ObjectArena,
+        pass_on: &mut Option<Key>,
+    ) -> Result<(), CallError> {
         let word = self.withdraw(arena);
         if scheduler::is_marked() {
             if let Some(word) = word
                 && word.end == Some(WordEnd::Chosen)
             {
-                word::wake(arena, (word.key, 1), None);
+                *pass_on = Some(word.key);
             }
             return Err(CallError::Ended);
         }
