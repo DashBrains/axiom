@@ -396,14 +396,16 @@ deadline again. The kernel counts deadlines in ticks and rounds each one up once
 
 ABI 1.10 adds `atomic_wait` and `atomic_wake`, which need no handle. A thread sleeps while a word of
 four bytes in its memory holds a value that it names, until another thread wakes it. The kernel
-compares the word and registers the thread in one hold of the object lock, so no wake after a store
-is lost. A private wait meets the wakes of its own program by the address. Any other wait meets those
-of every program that has mapped the same memory object, by the place in the object. A wake chooses
+compares the word and registers the thread under Space for a private wait or
+under `OBJECTS` for a shared wait. A private wait meets wakes in the same
+program at the same address. A shared wait meets wakes at the same offset
+from every program that maps the object. A wake chooses
 its threads and returns their number. A chosen thread returns 1, even if its deadline passes or its
 mapping goes before it runs. If it has to stop, it passes the wake on.
-The end of the mapping ends the wait. An address space and a memory object each have a set of the
-threads that wait for a word there, and the record of the wait is in the thread object, so the calls
-allocate nothing. `objects/word.rs` works on these sets, and `syscall/atomic.rs` has the calls. The
+The end of the mapping ends the wait. Private wait records live in thread slots
+and link to their address space. Shared records live in thread objects and link
+to both their address space and memory object. Neither form allocates.
+`objects/word.rs` works on these lists, and `syscall/atomic.rs` has the calls. The
 locks of the runtime use private waits.
 [Waiting for a word](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#waiting-for-a-word)
 

@@ -286,6 +286,7 @@ struct ThreadSlot {
     foreign: AtomicBool,
     port_hint: AtomicU32,
     caller: Published,
+    private_word: objects::word::PrivateWord,
     wait_links: [UnsafeCell<WaitLink>; abi::channel::MAX_WAIT],
     inner: UnsafeCell<SlotInner>,
 }
@@ -838,6 +839,7 @@ unsafe fn init_slot_in_place(slot: *mut ThreadSlot) {
     init_field!(foreign, AtomicBool::new(false));
     init_field!(port_hint, AtomicU32::new(0));
     init_field!(caller, Published::new());
+    init_field!(private_word, objects::word::PrivateWord::new());
     init_field!(
         wait_links,
         [const { UnsafeCell::new(WaitLink::EMPTY) }; abi::channel::MAX_WAIT]
@@ -849,6 +851,14 @@ pub(super) fn wait_link_cell(slot: usize, link: usize) -> &'static UnsafeCell<Wa
     slot_ref(slot)
         .and_then(|entry| entry.wait_links.get(link))
         .unwrap_or_else(|| panic!("wait link ({slot}, {link}) is out of range"))
+}
+
+/// The record of a place retained by the current claim or by a Space waiter
+/// list under its lock.
+pub(crate) fn private_word(place: ThreadPlace) -> &'static objects::word::PrivateWord {
+    &slot_ref(place.index())
+        .unwrap_or_else(|| panic!("private word wait names a missing slot"))
+        .private_word
 }
 
 #[cold]
@@ -1887,6 +1897,12 @@ pub(crate) fn is_place_marked(place: ThreadPlace) -> bool {
         objects::is_held_here(),
         "is_place_marked requires holding OBJECTS"
     );
+    is_waiter_marked(place)
+}
+
+/// Reads the mark while the owner of a live registration keeps its place live.
+#[inline]
+pub(crate) fn is_waiter_marked(place: ThreadPlace) -> bool {
     place.is_user()
         && slot_ref(place.index())
             .is_some_and(|slot| slot.marks.load(Ordering::Acquire) & IS_MARKED != 0)

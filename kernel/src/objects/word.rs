@@ -1,14 +1,11 @@
 //! Waits for a word in the memory of a program (ADR 0061, W1).
 //!
-//! There is no table of these waits, and nothing allocates. The record of a
-//! wait is in the object of its thread. Each address space has a FIFO `WaitList`
-//! of word waiters under its `Space` lock, and each memory object a FIFO
-//! `WaitList` of shared word waiters under `OBJECTS`.
+//! Waits allocate nothing. A private registration belongs to its Space and
+//! stores its outcome in the live thread slot. A shared wait keeps its
+//! record in the thread object and links in its Space and memory object.
 //!
-//! Everything here runs under `OBJECTS`, taking `Space` locks after `OBJECTS`
-//! (one space at a time) and `SCHEDULER` last for batched wakes. Ending a wait
-//! unlinks the thread from both lists and notes the end in its record, so a
-//! thread gets one wake at most and is never double-counted.
+//! Shared walks hold `OBJECTS` and take `Space` locks one at a time.
+//! Both forms unlink before waking under `SCHEDULER`.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -18,6 +15,9 @@ use object_arena::ObjectId;
 use super::wait::CallError;
 use super::{Object, ObjectArena, Thread, with_objects};
 use crate::scheduler::{self, ThreadPlace, WaitList};
+
+mod private;
+pub(crate) use private::{PrivateWord, PrivateWords};
 
 #[cfg(feature = "test-futex")]
 const PART_LIMIT: usize = 2;
@@ -225,25 +225,18 @@ fn with_key_list<R>(
     key: Key,
     f: impl FnOnce(&mut ObjectArena, &mut WaitList) -> R,
 ) -> Option<R> {
-    match key {
-        Key::Private { space, .. } => {
-            let Ok(Object::AddressSpace(owner)) = arena.get(space) else {
-                return None;
-            };
-            Some(f(arena, owner.control().lock().word_waiters_mut()))
-        }
-        Key::Object { object, .. } => {
-            let Ok(Object::Memory(memory)) = arena.get_mut(object) else {
-                return None;
-            };
-            let mut list = core::mem::replace(&mut memory.word_waiters, WaitList::EMPTY);
-            let result = f(arena, &mut list);
-            if let Ok(Object::Memory(memory)) = arena.get_mut(object) {
-                memory.word_waiters = list;
-            }
-            Some(result)
-        }
+    let Key::Object { object, .. } = key else {
+        panic!("private word wake entered the shared list");
+    };
+    let Ok(Object::Memory(memory)) = arena.get_mut(object) else {
+        return None;
+    };
+    let mut list = core::mem::replace(&mut memory.word_waiters, WaitList::EMPTY);
+    let result = f(arena, &mut list);
+    if let Ok(Object::Memory(memory)) = arena.get_mut(object) {
+        memory.word_waiters = list;
     }
+    Some(result)
 }
 
 #[derive(Clone, Copy)]
@@ -268,40 +261,24 @@ impl WakeWalk {
 /// Runs one bounded part of a wake under `OBJECTS`. Returns `true` if a marker
 /// was placed in the list and more holds remain.
 #[inline(never)]
-pub(crate) fn wake_step(
-    arena: &mut ObjectArena,
-    state: &mut WakeWalk,
-    private: Option<&mut WaitList>,
-) -> bool {
-    debug_assert!(
-        private.is_none() || matches!(state.key, Key::Private { .. }),
-        "private word waiters belong only to a private key"
-    );
+pub(crate) fn wake_step(arena: &mut ObjectArena, state: &mut WakeWalk) -> bool {
     if state.remaining == 0 {
         return false;
     }
     if state.remaining == 1 {
-        return wake_part(arena, state, (private, None));
+        return wake_part(arena, state, None);
     }
-    wake_many_part(arena, state, private)
+    wake_many_part(arena, state)
 }
 
 #[inline(never)]
-fn wake_many_part(
-    arena: &mut ObjectArena,
-    state: &mut WakeWalk,
-    private: Option<&mut WaitList>,
-) -> bool {
+fn wake_many_part(arena: &mut ObjectArena, state: &mut WakeWalk) -> bool {
     let mut batch = WakeBatch::EMPTY;
-    wake_part(arena, state, (private, Some(&mut batch)))
+    wake_part(arena, state, Some(&mut batch))
 }
 
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn wake_part(
-    arena: &mut ObjectArena,
-    state: &mut WakeWalk,
-    (private, batch): (Option<&mut WaitList>, Option<&mut WakeBatch>),
-) -> bool {
+fn wake_part(arena: &mut ObjectArena, state: &mut WakeWalk, batch: Option<&mut WakeBatch>) -> bool {
     let key = state.key;
     let run = |arena: &mut ObjectArena, waiters: &mut WaitList| {
         state.walk.step(
@@ -317,9 +294,6 @@ fn wake_part(
             },
         )
     };
-    if let Some(waiters) = private {
-        return run(arena, waiters);
-    }
     with_key_list(arena, key, run).unwrap_or(false)
 }
 
@@ -339,7 +313,7 @@ pub(crate) fn finish_wake(mut state: WakeWalk) -> Result<u32, CallError> {
             }
             return Err(CallError::Ended);
         }
-        if !with_objects(|arena, _| wake_step(arena, &mut state, None)) {
+        if !with_objects(|arena, _| wake_step(arena, &mut state)) {
             return Ok(state.woken);
         }
     }
@@ -350,7 +324,7 @@ pub(crate) fn finish_wake(mut state: WakeWalk) -> Result<u32, CallError> {
 #[inline(never)]
 pub(crate) fn wake_unmarked(key: Key, count: u32) {
     let mut state = WakeWalk::new(key, count);
-    while with_objects(|arena, _| wake_step(arena, &mut state, None)) {
+    while with_objects(|arena, _| wake_step(arena, &mut state)) {
         #[cfg(feature = "test-futex")]
         crate::tests::futex::between_word_wake_parts();
     }
