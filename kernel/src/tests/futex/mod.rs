@@ -736,6 +736,25 @@ fn parts(c: &mut Checks) {
         "private and shared drains must use separate holds"
     );
     assert_eq!(outcomes(&mut mixed), [INVALID; 4]);
+    drop((mixed, pair));
+
+    let mut client = program_with_words();
+    let waiters = [(); 3].map(|()| Waiter::parked(&mut client, FREE, PRIVATE));
+    let id = process_of(&client);
+    let ended = core::cell::Cell::new(false);
+    let result = client.hooks().begin_unmap(FREE, PAGE).complete(|| {
+        if !ended.replace(true) {
+            assert_eq!(registrations(), 1);
+            exit_beside(id, 7);
+        }
+    });
+    let end = client.proxy.end();
+    c.check("private unmap cancels its cursor when the target ends between parts")
+        .equals(
+            (ended.get(), result, end, registrations()),
+            (true, Err(AxiomError::NotFound), UserReturn::Exited(7), 0),
+        );
+    drop((waiters, client));
 }
 
 /// Two programs wait for one word. The one that has waited longer has to stop.
@@ -755,6 +774,27 @@ fn stops(c: &mut Checks) {
             (Ok(1), WOKEN, TIMED_OUT),
         );
     drop((chosen, next, last, client));
+
+    let mut client = program_with_words();
+    let chosen = Waiter::parked(&mut client, FREE, PRIVATE);
+    let mut other = [(); 2].map(|()| Waiter::parked(&mut client, FREE + 4, PRIVATE));
+    let mut next = Waiter::parked(&mut client, FREE, PRIVATE);
+    let mut last = Waiter::parked(&mut client, FREE, PRIVATE);
+    let woken = wake_now(&client, (FREE, 1, PRIVATE));
+    PART_PAUSES.store(1, Ordering::Relaxed);
+    with_objects(|_, _| scheduler::mark(chosen.thread.slot, ThreadEnd::Exited(0)));
+    assert!(turns_until(|| super::hooks::has_stopped(
+        chosen.thread.slot
+    )));
+    let pauses = PART_PAUSES.swap(0, Ordering::Relaxed) - 1;
+    let others_parked = [other[0].rest().0, other[1].rest().0];
+    c.check("a stopped private waiter passes its wake across parts to the next alone")
+        .equals(
+            (woken, pauses, others_parked, next.result(), last.result()),
+            (Ok(1), 1, [true; 2], WOKEN, TIMED_OUT),
+        );
+    assert_eq!(outcomes(&mut other), [TIMED_OUT; 2]);
+    drop((chosen, other, next, last, client));
 
     let waiting = || {
         let mut pair = Pair::new();
