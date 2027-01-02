@@ -20,10 +20,6 @@ impl ThreadSet {
         }
     }
 
-    pub(crate) const fn contains(self, slot: usize) -> bool {
-        self.0 & Self::only(slot).0 != 0
-    }
-
     pub(crate) const fn insert(&mut self, slot: usize) {
         self.0 |= Self::only(slot).0;
     }
@@ -32,15 +28,11 @@ impl ThreadSet {
         self.0 &= !Self::only(slot).0;
     }
 
-    /// The lowest slot that is not in the set.
-    pub(crate) fn first_missing(self) -> Option<usize> {
-        (0..USER_THREADS).find(|&slot| !self.contains(slot))
-    }
-
     pub(crate) const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
+    #[cfg(any(feature = "thread-hooks", feature = "linux-cost-hooks"))]
     pub(crate) const fn len(self) -> u32 {
         self.0.count_ones()
     }

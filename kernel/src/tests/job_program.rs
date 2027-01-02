@@ -116,13 +116,13 @@ impl JobProgram {
     pub(super) fn word_waiters(&self) -> usize {
         let id = process::object_id(self.program.handle()).expect("the process");
         let live = objects::with_objects(|arena, _| process::live_threads(arena, id));
-        (0..process::usermode::KERNEL_STACK_SLOTS)
-            .filter(|&slot| {
-                live.contains(slot)
-                    && matches!(
-                        scheduler::state(slot),
-                        scheduler::ThreadState::Blocked(scheduler::Block::Word { .. })
-                    )
+        live.as_slice()
+            .iter()
+            .filter(|place| {
+                matches!(
+                    scheduler::state(place.index()),
+                    scheduler::ThreadState::Blocked(scheduler::Block::Word { .. })
+                )
             })
             .count()
     }

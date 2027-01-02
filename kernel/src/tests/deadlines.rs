@@ -54,7 +54,7 @@ mod calls {
     use abi::clock::tick_start;
 
     use super::FAR;
-    use crate::scheduler::{self, Block, ThreadSet, ThreadState, clock};
+    use crate::scheduler::{self, Block, ThreadState, clock};
     use crate::tests::checks::Checks;
     use crate::tests::hooks;
     use crate::tests::proxy::Proxy;
@@ -141,7 +141,7 @@ mod calls {
             let slot = self.caller.slot();
             clock::advance_to(end - 1);
             let rounds = scheduler::switch_ins(slot);
-            scheduler::wake(ThreadSet::only(slot));
+            scheduler::wake_slot(slot);
             loop {
                 let is_done = self.caller.is_done();
                 let waits =
@@ -217,7 +217,7 @@ mod calls {
         fn parked_after_wake(&self) -> u64 {
             let slot = self.caller.slot();
             let rounds = scheduler::switch_ins(slot);
-            scheduler::wake(ThreadSet::only(slot));
+            scheduler::wake_slot(slot);
             let latest = clock::ticks() + PATIENCE;
             while scheduler::switch_ins(slot) == rounds {
                 assert!(clock::ticks() < latest, "the wake has an effect");

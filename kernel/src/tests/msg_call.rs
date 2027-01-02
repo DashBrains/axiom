@@ -18,7 +18,7 @@ use crate::objects::jobs::{IpcPayer, PrivateBacking, assert_recount, ipc_usage};
 use crate::objects::wait::CallError;
 use crate::objects::{self, ObjectArena, address_space};
 use crate::process;
-use crate::scheduler::{self, Block, ThreadSet, ThreadState, clock};
+use crate::scheduler::{self, Block, ThreadState, clock};
 
 use super::checks::Checks;
 use super::deadlines::{FAR, TimedCall, deadline_in};
@@ -470,7 +470,7 @@ fn only_thread(arena: &ObjectArena, process: ObjectId) -> ObjectId {
 
 /// Starts the next round of the wait of `p`.
 fn wake(p: &Proxy) {
-    scheduler::wake(ThreadSet::only(p.slot()));
+    scheduler::wake_slot(p.slot());
 }
 
 /// The result as a program would see it. No thread of the kernel is marked.

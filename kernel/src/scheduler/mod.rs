@@ -100,7 +100,7 @@ pub(crate) enum Block {
     },
     Turn,
     CleanupTurn {
-        slot: usize,
+        place: ThreadPlace,
     },
 }
 
@@ -130,7 +130,7 @@ impl Block {
             | Self::FaultPort { deadline }
             | Self::Device { deadline }
             | Self::Word { deadline } => clock::ticks() >= deadline,
-            Self::CleanupTurn { slot } => crate::filesystem::turn::owns_disk(slot),
+            Self::CleanupTurn { place } => crate::filesystem::turn::owns_disk(place),
             Self::Page | Self::Turn => false,
         }
     }
@@ -315,13 +315,19 @@ struct KernelSlot {
     ticks_charged: AtomicU64,
     #[cfg(feature = "qemu-test")]
     switch_ins: AtomicU64,
+    wait_link: UnsafeCell<WaitLink>,
 }
+
+// SAFETY: `wait_link` is accessed exclusively under the owning lock of the
+// `WaitList` it is linked into (`OBJECTS` for disk turns, list lock for cursors).
+unsafe impl Sync for KernelSlot {}
 
 static KERNEL_SLOT: KernelSlot = KernelSlot {
     context: AtomicU64::new(0),
     ticks_charged: AtomicU64::new(0),
     #[cfg(feature = "qemu-test")]
     switch_ins: AtomicU64::new(0),
+    wait_link: UnsafeCell::new(WaitLink::EMPTY),
 };
 
 static SLABS: [AtomicPtr<ThreadSlab>; MAX_SLABS] =
@@ -783,6 +789,12 @@ pub(super) fn wait_link_cell(slot: usize, link: usize) -> &'static UnsafeCell<Wa
         .unwrap_or_else(|| panic!("wait link ({slot}, {link}) is out of range"))
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn kernel_wait_link_cell() -> &'static UnsafeCell<WaitLink> {
+    &KERNEL_SLOT.wait_link
+}
+
 fn assert_links_unlinked(slot: &ThreadSlot) {
     for link in &slot.wait_links {
         // SAFETY: `slot` is stopped and unclaimed (or unstarted), and a thread
@@ -918,9 +930,9 @@ fn has_ports_slot(slot: &ThreadSlot, process: u32) -> bool {
     process != 0 && slot.port_hint.load(Ordering::Acquire) == process
 }
 
-/// Copies the grant list to the driver process's live slots while the caller
+/// Copies the grant list to the driver process's live places while the caller
 /// holds `OBJECTS`.
-pub(crate) fn set_ports(driver: ObjectId, live: ThreadSet, ranges: PortRanges) {
+pub(crate) fn set_ports(driver: ObjectId, live: &[ThreadPlace], ranges: PortRanges) {
     #[cfg(debug_assertions)]
     debug_assert!(
         objects::is_held_here(),
@@ -929,15 +941,19 @@ pub(crate) fn set_ports(driver: ObjectId, live: ThreadSet, ranges: PortRanges) {
     let process = driver.to_raw();
     let owner = port_owner(process, ranges);
     let mut scheduler = SCHEDULER.lock();
-    for index in live.slots() {
-        let Some(slot) = slot_ref(index) else {
+    for &place in live {
+        if !place.is_user() {
+            continue;
+        }
+        let Some(slot) = slot_ref(place.index()) else {
+            continue;
+        };
+        let Some(inner) = scheduler.inner_for_place_mut(place) else {
             continue;
         };
         // SAFETY: `SCHEDULER` is held exclusively.
         if unsafe { slot.caller.get() }.is_some_and(|caller| caller.process == driver) {
-            if let Some(inner) = scheduler.inner_mut(index) {
-                inner.ports = ranges;
-            }
+            inner.ports = ranges;
             slot.port_hint.store(owner, Ordering::Release);
         }
     }
@@ -1088,7 +1104,7 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
     scheduler.live_slots += 1;
     let node = Scheduler::node_of(place);
     scheduler.push_back(QueueKind::Runnable, node);
-    let wake = idle::Wake::for_threads(&scheduler, ThreadSet::only(index));
+    let wake = idle::Wake::for_place(&scheduler, place);
     drop(scheduler);
     wake.send();
     Ok(())
@@ -1502,10 +1518,23 @@ pub(crate) fn wake(threads: ThreadSet) {
     crate::tests::linux_cost::wakes(threads);
 
     let mut scheduler = SCHEDULER.lock();
+    let mut any = 0usize;
+    #[cfg(feature = "smp-user-hooks")]
+    let mut placed = 0u64;
     for index in threads.slots() {
         scheduler.wake_index(index, None);
+        #[cfg(feature = "smp-user-hooks")]
+        if let Some(cpu) = scheduler.inner(index).and_then(|inner| inner.placement) {
+            placed |= 1 << cpu.get();
+            continue;
+        }
+        any += 1;
     }
-    let wake = idle::Wake::for_threads(&scheduler, threads);
+    let wake = idle::Wake::from_counts(
+        any,
+        #[cfg(feature = "smp-user-hooks")]
+        placed,
+    );
     drop(scheduler);
 
     wake.send();
@@ -1553,6 +1582,21 @@ fn wake_places_with(places: &[ThreadPlace], mut before_wake: impl FnMut(&mut Slo
 /// Wakes one thread if its slot still holds `place`'s exact generation.
 pub(crate) fn wake_place(place: ThreadPlace) {
     wake_places(&[place]);
+}
+
+/// The current generational place of `slot` (used by slot-indexed test fixtures).
+#[cfg(feature = "qemu-test")]
+pub(crate) fn place_of(slot: usize) -> Option<ThreadPlace> {
+    let scheduler = SCHEDULER.lock();
+    scheduler.inner(slot).map(|inner| inner.place(slot))
+}
+
+/// Wakes the current occupant of `slot` (used by slot-indexed test fixtures).
+#[cfg(feature = "qemu-test")]
+pub(crate) fn wake_slot(slot: usize) {
+    if let Some(place) = place_of(slot) {
+        wake_place(place);
+    }
 }
 
 /// Wakes every thread in `places` whose slot still matches its exact generation.
@@ -1653,7 +1697,7 @@ pub(crate) fn mark_place(place: ThreadPlace, end: ThreadEnd) {
             let node = Scheduler::node_of(place);
             scheduler.push_back(QueueKind::Runnable, node);
         }
-        let wake = idle::Wake::for_threads(&scheduler, ThreadSet::only(index));
+        let wake = idle::Wake::for_place(&scheduler, place);
         (holder, wake)
     };
 
@@ -1706,7 +1750,7 @@ pub(crate) fn request_report(place: ThreadPlace, target: ReportTarget) -> Option
         let node = Scheduler::node_of(place);
         scheduler.push_back(QueueKind::Runnable, node);
     }
-    let wake = idle::Wake::for_threads(&scheduler, ThreadSet::only(index));
+    let wake = idle::Wake::for_place(&scheduler, place);
     drop(scheduler);
 
     if blocked && holder.is_none() {
