@@ -73,6 +73,44 @@ One-vCPU release TCG measured 3,369 instructions for the 32-byte pair
 18,654 to 18,837 instructions (0.98%). The longest measured 8 KiB Pair
 hold was 3,058 instructions. Local replies and parks are unstarted.
 
+## M45 step 10a, part 2c-1b. Bounded-part word wakes and mapping ends
+
+Complete. Word wakes, pass-on wakes from marked threads, and mapping ends now
+walk FIFO `WaitList` queues in bounded parts (at most 64 nodes per hold; 2 in
+the `futex` test kernel) while preserving oldest-first order, exact wake counts,
+and store visibility. Each registration takes a monotonic `WordWait::order`
+under `OBJECTS`; hold 1 fixes that order as its cutoff so late registrations
+cannot starve termination. Between holds, a walk parks a prepaid marker node
+(`wait_links[0]` for user threads, `KernelSlot::walk_cursor` for the kernel
+thread) skipped by foreign walks, drains, counts, and `is_empty` while `Drop`
+still requires an empty list; teardown drains unlink markers with waiters, and
+a marked waker removes its marker and returns `Ended`. No new dependency is added.
+
+- `kernel/src/scheduler/{mod,wait_list}.rs`: `KernelSlot::walk_cursor`, marker
+  insert/take, foreign-marker skipping, and marker-aware `Drop`.
+- `kernel/src/objects/{word,wait,address_space}.rs`, `kernel/src/syscall/atomic.rs`:
+  `Walk`, `WakeWalk`, `wake_step`, `finish_wake`, `wake_unmarked`, `end_in_step`
+  (keeping `self.span` `Changing` until the final hold), and single-waiter fast path.
+- `kernel/src/tests/futex/mod.rs`, `tools/test-serial.sh`: private/shared
+  between-parts tests (late registration, timeout, marked waiter/waker, foreign
+  marker, multi-part `end_in`, drained object; `futex` 286 to 299 checks).
+- `docs/adr/0061-atomic-waits-wait-sets-timers-and-clocks.md`, `docs/invariants.md`
+  (S7, W1): document bounded-part word wakes and markers.
+
+Verification (`AXIOM_NET_PORT=50471 CARGO_INCREMENTAL=0`, default debug):
+`tools/ci.sh checks` passed (boot archive SHA-256
+`bc4e01c98cdbb4166f1733bc70ddee9eec40823d867bda660f909386816a7fad`); debug passed
+all 17 cases (`futex smp smp-ipc threads stop timers mem-objects mem-negative
+mem-program smp-unmap smp-holds linux-applets fault-wait delegate-end delegate-smp
+user-copy msg-call`) and `--release` all 16 (without `msg-call`). Release 1-vCPU
+`-icount` medians (4,096 samples): `empty-call-1` 181, `message-round-trip-1`
+18,578, `switch-1` 7,081, `futex-wake-1` 784 (-0.13% vs 785). Per-waiter hold
+cost (`PART_LIMIT = 64`): ~89/90 insns walked, 423/638 woken, 384/569 ended
+(~41k insns max per 64-node hold, under 250,000 at 1,024 waiters). Three
+deliberate defects failed `futex` deterministically and were reverted. Known
+limitation: scheduler slot cap stays 32 until part 2c-2. Next milestone: M45
+step 10a, part 2c-2 (1,024-slot cap), not started.
+
 ## M45 step 10a, part 2c-1a. Intrusive disk turns and removal of non-channel thread masks
 
 Complete. File and disk turns now use intrusive non-allocating FIFO `WaitList`

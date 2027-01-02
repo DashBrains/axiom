@@ -160,7 +160,7 @@ pub(super) fn wake(
         .ok_or(AxiomError::InvalidArgument)?;
 
     if matches!(word.scope, Scope::Private) {
-        let woken = with_objects(|arena, _| {
+        let (walk, more) = with_objects(|arena, _| {
             let space = super::caller_identity(arena, caller)?.space;
             let Object::AddressSpace(owner) = arena.get(space).map_err(arena_error)? else {
                 return Err(AxiomError::WrongKind);
@@ -169,17 +169,28 @@ pub(super) fn wake(
             let mut state = owner.lock();
             state.check_live()?;
             state.byte_range_end(address, WORD_BYTES)?;
-            Ok(word::wake(
-                arena,
-                (Key::Private { space, address }, count),
-                Some(state.word_waiters_mut()),
-            ))
+            let mut walk = word::WakeWalk::new(Key::Private { space, address }, count);
+            let more = word::wake_step(arena, &mut walk, Some(state.word_waiters_mut()));
+            Ok((walk, more))
         })?;
+        let woken = if more {
+            word::finish_wake(walk)?
+        } else {
+            walk.woken
+        };
         return Ok(woken.into());
     }
 
-    complete(caller, |round| {
+    let (walk, more) = complete(caller, |round| {
         let key = word.key(round.arena, (&round.memory, Permissions::WRITE))?;
-        Ok(word::wake(round.arena, (key, count), None).into())
-    })
+        let mut walk = word::WakeWalk::new(key, count);
+        let more = word::wake_step(round.arena, &mut walk, None);
+        Ok((walk, more))
+    })?;
+    let woken = if more {
+        word::finish_wake(walk)?
+    } else {
+        walk.woken
+    };
+    Ok(woken.into())
 }

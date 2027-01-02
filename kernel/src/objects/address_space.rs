@@ -1099,24 +1099,42 @@ impl Change {
             feature = "test-tickets-negative"
         ))]
         crate::tests::hooks::pause_mapping(crate::tests::hooks::MappingPause::BeforeFinish);
-        with_objects(|arena, _| {
-            let mut space = space_mut(arena, self.space)?;
-            match self.kind {
-                ChangeKind::Map { .. } => space.mappings.finish_map(self.span),
-                ChangeKind::Protect { permissions, .. } => {
-                    space.mappings.finish_protect(self.span, permissions);
+        let mut end_walk = self.takes_reading().then_some(word::Walk::EMPTY);
+        loop {
+            let done = with_objects(|arena, _| {
+                let Object::AddressSpace(owner) = arena.get(self.space).map_err(arena_error)?
+                else {
+                    return Err(AxiomError::WrongKind);
+                };
+                let control = owner.control();
+                let mut space = control.lock();
+                space.check_live()?;
+                if let Some(walk) = &mut end_walk
+                    && !word::end_in_step(
+                        arena,
+                        (self.space, self.span),
+                        (space.word_waiters_mut(), walk),
+                    )
+                {
+                    return Ok(false);
                 }
-                ChangeKind::Unmap(afterward) => space.mappings.finish_unmap(self.span, afterward),
+                match self.kind {
+                    ChangeKind::Map { .. } => space.mappings.finish_map(self.span),
+                    ChangeKind::Protect { permissions, .. } => {
+                        space.mappings.finish_protect(self.span, permissions);
+                    }
+                    ChangeKind::Unmap(afterward) => {
+                        space.mappings.finish_unmap(self.span, afterward);
+                    }
+                }
+                space.wake();
+                Ok(true)
+            })?;
+            if done {
+                return Ok(());
             }
-            space.wake();
-            let words = self.takes_reading() && !space.word_waiters().is_empty();
-            drop(space);
-
-            if words {
-                word::end_in(arena, self.space, self.span);
-            }
-            Ok(())
-        })
+            pause();
+        }
     }
 
     fn install_tables(&mut self, pause: &impl Fn()) -> Result<(), AxiomError> {

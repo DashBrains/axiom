@@ -32,7 +32,7 @@ use abi::memory::{MapRequest, Permissions};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use handle_table::Access;
 use object_arena::ObjectId;
 
@@ -41,7 +41,7 @@ use crate::objects::jobs::{PrivateBacking, assert_recount};
 use crate::objects::wait::CallError;
 use crate::objects::{self, insert_memory, with_objects};
 use crate::process::{self, UserReturn};
-use crate::scheduler::{self, Block, ThreadState, clock};
+use crate::scheduler::{self, Block, ThreadEnd, ThreadState, clock};
 use crate::syscall::wake_as;
 use crate::tests::checks::Checks;
 use crate::tests::deadlines::{FAR, TimedCall, deadline_in};
@@ -53,10 +53,27 @@ use crate::tests::mem_client::{ALL, Client, FREE, PAGE, raw};
 use crate::tests::proxy::Sibling;
 
 static ATOMIC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static PART_PAUSES: AtomicUsize = AtomicUsize::new(0);
+static PART_HOLD: AtomicBool = AtomicBool::new(false);
+static PART_RESUME: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn record_atomic_call() {
     // Counts calls only. Test ordering comes from the job channel.
     ATOMIC_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn between_word_wake_parts() {
+    if PART_PAUSES.load(Ordering::Relaxed) != 0 {
+        assert!(
+            PART_PAUSES.fetch_add(1, Ordering::Relaxed) < 32,
+            "word wake paused too many times"
+        );
+    }
+    if PART_HOLD.swap(false, Ordering::AcqRel) {
+        while !PART_RESUME.load(Ordering::Acquire) {
+            scheduler::yield_now();
+        }
+    }
 }
 
 const WAIT: u64 = syscall::ATOMIC_WAIT;
@@ -105,6 +122,7 @@ pub(super) fn run() {
         ("nor do keys", keys),
         ("nor do counted wakes", counts),
         ("nor do all threads at once", all_threads),
+        ("nor do wakes in parts", parts),
         ("nor do threads that stop", stops),
         ("nor do deadlines", deadlines),
         ("nor do mappings that end", mappings::ends),
@@ -576,6 +594,126 @@ fn all_threads(c: &mut Checks) {
             (after_end, peer_wake),
             ((UserReturn::Exited(5), before, 2), (Ok(1), WOKEN)),
         );
+}
+
+fn pause_wake(waker: &mut Sibling, (addr, count, flags): (u64, u32, u64)) {
+    PART_PAUSES.store(1, Ordering::Relaxed);
+    PART_RESUME.store(false, Ordering::Release);
+    PART_HOLD.store(true, Ordering::Release);
+    waker.post(WAKE, [addr, count.into(), flags, 0, 0]);
+    assert!(turns_until(|| !PART_HOLD.load(Ordering::Acquire)));
+}
+
+fn resume_wake(waker: &mut Sibling) -> Result<u64, AxiomError> {
+    PART_RESUME.store(true, Ordering::Release);
+    assert!(turns_until(|| waker.is_done()));
+    PART_PAUSES.store(0, Ordering::Relaxed);
+    waker.finish()
+}
+
+fn outcomes<const N: usize>(w: &mut [Waiter; N]) -> [Result<u64, AxiomError>; N] {
+    w.each_mut().map(Waiter::result)
+}
+
+/// Bounded-part wakes and mapping ends with interleaving between two parts.
+fn parts(c: &mut Checks) {
+    let stop_slot = |slot| with_objects(|_, _| scheduler::mark(slot, ThreadEnd::WithProcess));
+    let r3 = |w: &mut [Waiter; 4]| [w[0].result(), w[1].result(), w[3].result()];
+    for flags in [PRIVATE, SHARED] {
+        let scope = scope(flags);
+        let mut client = program_with_words();
+        let mut waker = sibling(&mut client);
+        let per = if flags == PRIVATE { 1 } else { 2 };
+
+        // 1. Other words in front + late registration between parts.
+        let mut other = [(); 2].map(|()| Waiter::parked(&mut client, FREE + 4, flags));
+        let mut w2 = [(); 2].map(|()| Waiter::parked(&mut client, FREE, flags));
+        pause_wake(&mut waker, (FREE, EVERYONE, flags));
+        let reg = registrations();
+        let mut late = Waiter::parked(&mut client, FREE, flags);
+        let woken = resume_wake(&mut waker);
+        let parked = late.rest().0;
+        assert_eq!(wake_now(&client, (FREE, 1, flags)), Ok(1));
+        assert_eq!(wake_now(&client, (FREE + 4, EVERYONE, flags)), Ok(2));
+        let got = (reg, woken, outcomes(&mut w2), parked, late.result());
+        c.check(&alloc::format!("{scope} parts skip late"))
+            .equals(got, (4 * per, Ok(2), [WOKEN; 2], true, WOKEN));
+        assert_eq!(outcomes(&mut other), [WOKEN; 2]);
+
+        // 2. Timeout right after the marker between parts.
+        let mut w = [(); 4].map(|()| Waiter::new(&mut client));
+        w[0].park(FREE, flags);
+        w[1].park(FREE, flags);
+        w[2].post([FREE, OLD.into(), flags, deadline_in(2), 0]);
+        assert!(w[2].parks());
+        w[3].park(FREE, flags);
+        pause_wake(&mut waker, (FREE, 3, flags));
+        clock::advance_to(clock::ticks() + 2);
+        assert!(turns_until(|| w[2].thread.is_done()));
+        let got = (resume_wake(&mut waker), w[2].finish(), r3(&mut w));
+        c.check(&alloc::format!("{scope} parts pass timeout"))
+            .equals(got, (Ok(3), TIMED_OUT, [WOKEN; 3]));
+
+        // 3. Second wake on the same word skips foreign marker.
+        w.iter_mut().for_each(|x| x.park(FREE, flags));
+        pause_wake(&mut waker, (FREE, 4, flags));
+        let second = wake_now(&client, (FREE, 1, flags));
+        let got = (second, resume_wake(&mut waker), outcomes(&mut w));
+        c.check(&alloc::format!("second {scope} wake skips foreign marker"))
+            .equals(got, (Ok(1), Ok(3), [WOKEN; 4]));
+
+        // 4. Waiter marked between parts, then waker marked between parts.
+        w.iter_mut().for_each(|x| x.park(FREE, flags));
+        pause_wake(&mut waker, (FREE, 3, flags));
+        stop_slot(w[2].thread.slot);
+        let woken = resume_wake(&mut waker);
+        assert!(turns_until(|| super::hooks::has_stopped(w[2].thread.slot)));
+        c.check(&alloc::format!("{scope} parts skip marked waiter"))
+            .equals((woken, r3(&mut w)), (Ok(3), [WOKEN; 3]));
+
+        [0, 1, 3].into_iter().for_each(|i| w[i].park(FREE, flags));
+        pause_wake(&mut waker, (FREE, EVERYONE, flags));
+        stop_slot(waker.slot);
+        PART_RESUME.store(true, Ordering::Release);
+        assert!(turns_until(|| super::hooks::has_stopped(waker.slot)));
+        PART_PAUSES.store(0, Ordering::Relaxed);
+        let rest = wake_now(&client, (FREE, EVERYONE, flags));
+        c.check(&alloc::format!("{scope} marked waker removes marker"))
+            .equals((rest, r3(&mut w)), (Ok(1), [WOKEN; 3]));
+    }
+
+    // 5a. Multi-part end_in skips foreign wake marker and keeps outside waiters.
+    let (mut client, _) = Client::new(&[]);
+    client.map_new(FREE, 2 * PAGE).expect("map two pages");
+    fill(&mut client, FREE);
+    fill(&mut client, FREE + PAGE);
+    let mut waker = sibling(&mut client);
+    let mut kept = [(); 2].map(|()| Waiter::parked(&mut client, FREE + PAGE, PRIVATE));
+    let mut gone = [(); 3].map(|()| Waiter::parked(&mut client, FREE, PRIVATE));
+    pause_wake(&mut waker, (FREE, EVERYONE, PRIVATE));
+    client.hooks().unmap(FREE);
+    let woken = resume_wake(&mut waker);
+    let parked = (kept[0].rest().0, kept[1].rest().0);
+    assert_eq!(wake_now(&client, (FREE + PAGE, EVERYONE, PRIVATE)), Ok(2));
+    let got = (woken, outcomes(&mut gone), parked, outcomes(&mut kept));
+    c.check("multi-part end_in skips marker and keeps outside waiters")
+        .equals(got, (Ok(0), [INVALID; 3], (true, true), [WOKEN; 2]));
+    drop((kept, gone, waker, client));
+
+    // 5b. Shared object drained and freed between two parts of a shared wake.
+    let mut pair = Pair::new();
+    let mut waker = sibling(&mut pair.second);
+    let mut w = [(); 4].map(|()| Waiter::parked(&mut pair.first, FIRST, SHARED));
+    pause_wake(&mut waker, (SECOND, EVERYONE, SHARED));
+    assert!(pair.first.proxy.close(pair.handles[0]).is_ok());
+    assert!(pair.second.proxy.close(pair.handles[1]).is_ok());
+    for addr in [FREE, FREE + WORDS, FREE + 2 * WORDS] {
+        pair.first.hooks().unmap(addr);
+    }
+    pair.second.hooks().unmap(ELSEWHERE);
+    let got = (resume_wake(&mut waker), outcomes(&mut w));
+    c.check("shared wake ends when object drains between parts")
+        .equals(got, (Ok(2), [WOKEN, WOKEN, INVALID, INVALID]));
 }
 
 /// Two programs wait for one word. The one that has waited longer has to stop.
