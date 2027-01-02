@@ -38,7 +38,7 @@ use crate::objects::{
     self, HandleRef, OBJECT_LIMIT, Object, ObjectArena, conditions::changed, drop_reference,
     undo_insert,
 };
-use crate::scheduler::{self, ThreadSet};
+use crate::scheduler::{self, WaitList};
 
 pub(crate) mod calls;
 mod pair;
@@ -311,6 +311,23 @@ impl LockedEnd<'_> {
             .then(|| detach_unread(end, (id, peer), completion))
             .flatten()
     }
+
+    pub(crate) fn last_rights_lost(&self, withdrawn: Rights) -> Rights {
+        if self.here().writers == 0 {
+            withdrawn
+        } else {
+            withdrawn.difference(Rights::WRITE)
+        }
+    }
+
+    pub(crate) fn wake_loss(&mut self, lost: Rights) {
+        let reader = lost.contains(Rights::READ);
+        let writer = lost.contains(Rights::WRITE);
+        self.here_mut().wake_loss((reader, writer));
+        if writer {
+            self.peer_mut().wake(Interest::Message);
+        }
+    }
 }
 
 impl BoundEnd<'_> {
@@ -388,7 +405,7 @@ impl Messages {
 }
 
 /// Which change a waiter watches on this queue.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Interest {
     Message,
     Room,
@@ -396,16 +413,17 @@ pub(crate) enum Interest {
     CallPeer,
 }
 
+type Waiters = [WaitList; 4];
+
+const EMPTY_WAITERS: Waiters = [const { WaitList::EMPTY }; 4];
+
 /// One end of a channel.
 pub(crate) struct Endpoint {
     /// The other end; stale once it is destroyed.
     peer: ObjectId,
     /// Messages sent to this end, oldest first.
     messages: Messages,
-    message_waiters: ThreadSet,
-    room_waiters: ThreadSet,
-    reader_loss_waiters: ThreadSet,
-    call_waiters: ThreadSet,
+    legacy_waiters: Waiters,
     /// The entries of wait sets that name this end.
     watchers: Watchers,
     /// In the low bits, endpoint grants this end holds. Above them, grants of
@@ -418,10 +436,7 @@ impl Endpoint {
         Self {
             peer,
             messages,
-            message_waiters: ThreadSet::EMPTY,
-            room_waiters: ThreadSet::EMPTY,
-            reader_loss_waiters: ThreadSet::EMPTY,
-            call_waiters: ThreadSet::EMPTY,
+            legacy_waiters: EMPTY_WAITERS,
             watchers: Watchers::EMPTY,
             queue_counts: 0,
         }
@@ -529,6 +544,17 @@ impl Endpoint {
         Ok(change(&mut end.control.lock().end_mut(end.side).queue))
     }
 
+    pub(crate) fn lock_native(&self) -> Option<LockedEnd<'_>> {
+        let Messages::Native(end) = &self.messages else {
+            return None;
+        };
+        Some(LockedEnd {
+            control: &end.control,
+            side: end.side,
+            pair: end.control.lock(),
+        })
+    }
+
     pub(crate) fn pair_owner(&self) -> Result<PairOwner, AxiomError> {
         let Messages::Native(end) = &self.messages else {
             return Err(AxiomError::Unsupported);
@@ -559,6 +585,21 @@ impl Endpoint {
 }
 
 impl LockedEnd<'_> {
+    pub(crate) fn readable(&self) -> bool {
+        self.here().queue.len() != 0 || self.peer().writers == 0
+    }
+
+    pub(crate) fn condition_holds(&self, condition: Conditions) -> Option<bool> {
+        match condition {
+            Conditions::READABLE => Some(self.readable()),
+            Conditions::WRITABLE => {
+                Some(!self.peer().reader || self.peer().queue.len() < QUEUE_MESSAGES)
+            }
+            Conditions::CLOSED => Some(!self.peer().reader),
+            _ => None,
+        }
+    }
+
     pub(crate) fn front_dimensions(&self) -> Result<(usize, usize, u64), AxiomError> {
         if let Some(message) = self.here().queue.front() {
             return Ok((
@@ -644,13 +685,19 @@ impl Endpoint {
     }
 
     /// The threads that watch this queue for `interest`.
-    pub(crate) const fn waiters(&mut self, interest: Interest) -> &mut ThreadSet {
-        match interest {
-            Interest::Message => &mut self.message_waiters,
-            Interest::Room => &mut self.room_waiters,
-            Interest::ReaderLoss => &mut self.reader_loss_waiters,
-            Interest::CallPeer => &mut self.call_waiters,
+    pub(crate) fn with_waiters<R>(
+        &mut self,
+        interest: Interest,
+        work: impl FnOnce(&mut WaitList) -> R,
+    ) -> R {
+        match &self.messages {
+            Messages::Legacy(_) => work(waiter_list(&mut self.legacy_waiters, interest)),
+            Messages::Native(end) => work(end.control.lock().end_mut(end.side).waiters(interest)),
         }
+    }
+
+    pub(crate) fn check_watched(&self, pair: &LockedEnd<'_>) {
+        debug_assert_eq!(pair.here().watched, !self.watchers.is_empty());
     }
 
     pub(crate) const fn watchers(&mut self) -> &mut Watchers {
@@ -725,38 +772,43 @@ impl Endpoint {
         });
     }
 
-    pub(crate) fn mark_closed(&self) {
+    pub(crate) fn mark_closed(&mut self) {
         if let Messages::Native(end) = &self.messages {
             let mut pair = end.control.lock();
             let side = pair.end_mut(end.side);
             side.closed = true;
+            debug_assert!(!side.watched, "a retired end is still watched (W2)");
             side.reader = false;
             side.writers = 0;
             let ids = side.calls.take();
+            side.wake_all();
+            pair.end_mut(end.side.other()).wake(Interest::Message);
             drop(pair);
             drop(ids);
+        } else {
+            self.legacy_waiters.iter_mut().for_each(WaitList::wake_all);
         }
     }
 
     /// How many registrations there are here.
     #[cfg(feature = "thread-hooks")]
     pub(crate) fn waiting(&self) -> u32 {
-        [
-            self.message_waiters,
-            self.room_waiters,
-            self.reader_loss_waiters,
-            self.call_waiters,
-        ]
-        .into_iter()
-        .map(ThreadSet::len)
-        .sum()
+        match &self.messages {
+            Messages::Legacy(_) => self.legacy_waiters.iter().map(WaitList::len).sum(),
+            Messages::Native(end) => end.control.lock().end(end.side).waiting(),
+        }
     }
 
-    /// Wakes every waiter (each re-checks and re-registers if needed). A change that
-    /// makes a condition true goes through [`changed`] instead.
+    #[cfg(feature = "test-msg-negative")]
     pub(crate) fn wake(&mut self, interest: Interest) {
-        scheduler::wake(core::mem::take(self.waiters(interest)));
+        self.with_waiters(interest, WaitList::wake_all);
     }
+}
+
+fn waiter_list(waiters: &mut Waiters, interest: Interest) -> &mut WaitList {
+    waiters
+        .get_mut(interest as usize)
+        .unwrap_or_else(|| panic!("each interest has a waiter list"))
 }
 
 fn remove_holds(carries: &mut u32, count: u16) {
@@ -888,10 +940,12 @@ pub(crate) fn remove_rights(
     if last {
         pair.here_mut().closed = true;
     }
+    let lost = pair.last_rights_lost(rights);
+    pair.wake_loss(lost);
     #[cfg(feature = "test-smp-ipc")]
     pair.check_commit(ticket);
     drop(pair);
-    tell_loss(arena, id, rights);
+    signal_loss(arena, peer, lost);
     queue
 }
 
@@ -961,7 +1015,13 @@ pub(crate) fn finish_loss(
     (id, rights): (ObjectId, Rights),
     completion: Option<ObjectId>,
 ) -> Option<DetachedQueue> {
-    tell_loss(arena, id, rights);
+    let endpoint = endpoint(arena, id)?;
+    let peer = endpoint.peer;
+    let mut pair = endpoint.lock_native()?;
+    let lost = pair.last_rights_lost(rights);
+    pair.wake_loss(lost);
+    drop(pair);
+    signal_loss(arena, peer, lost);
     if !rights.contains(Rights::READ) {
         return None;
     }
@@ -969,31 +1029,30 @@ pub(crate) fn finish_loss(
     take_unread(arena, id, completion)
 }
 
-/// Tells those who watch for a change that the loss of `rights` at the new channel
-/// end `id` can have made. Every condition is one of the other end.
-pub(crate) fn tell_loss(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
-    let Some(endpoint) = endpoint_mut(arena, id) else {
+/// Publishes a move's loss after its enclosing syscall has committed.
+/// A lost `WRITE` was the last writer in the move's Pair hold.
+pub(crate) fn tell_loss(arena: &mut ObjectArena, id: ObjectId, lost: Rights) {
+    let Some(endpoint) = endpoint(arena, id) else {
         return;
     };
-    let Messages::Native(end) = &endpoint.messages else {
-        return;
-    };
-
-    let lost_writer =
-        rights.contains(Rights::WRITE) && end.control.lock().end(end.side).writers == 0;
-    let lost_reader = rights.contains(Rights::READ);
-    if lost_writer || lost_reader {
-        endpoint.wake(Interest::CallPeer);
-    }
     let peer = endpoint.peer;
+    let Some(mut pair) = endpoint.lock_native() else {
+        return;
+    };
+    pair.wake_loss(lost);
+    drop(pair);
+    signal_loss(arena, peer, lost);
+}
+
+pub(crate) fn signal_loss(arena: &mut ObjectArena, peer: ObjectId, lost: Rights) {
     // One call, because each walks all entries that watch the peer.
-    let conditions = match (lost_reader, lost_writer) {
+    let conditions = match (lost.contains(Rights::READ), lost.contains(Rights::WRITE)) {
         (true, true) => Conditions::WRITABLE | Conditions::CLOSED | Conditions::READABLE,
         (true, false) => Conditions::WRITABLE | Conditions::CLOSED,
         (false, true) => Conditions::READABLE,
         (false, false) => return,
     };
-    changed(arena, peer, conditions);
+    objects::wait_set::signal(arena, peer, conditions);
 }
 
 /// How many of `transfers` carry an endpoint.
@@ -1101,13 +1160,13 @@ pub(crate) fn finalize(
     completion: Option<ObjectId>,
 ) -> Option<DetachedQueue> {
     objects::with_objects(|arena, _| {
-        for interest in [
-            Interest::Message,
-            Interest::Room,
-            Interest::ReaderLoss,
-            Interest::CallPeer,
-        ] {
-            endpoint.wake(interest);
+        if let Messages::Native(end) = &endpoint.messages {
+            end.control.lock().end_mut(end.side).wake_all();
+        } else {
+            endpoint
+                .legacy_waiters
+                .iter_mut()
+                .for_each(WaitList::wake_all);
         }
         let all = Conditions::READABLE | Conditions::WRITABLE | Conditions::CLOSED;
         changed(arena, endpoint.peer, all);

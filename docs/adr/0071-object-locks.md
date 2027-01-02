@@ -69,7 +69,7 @@ or detached destruction. Interrupt handlers keep their bounded atomic path.
 | Runnable state, marks, claims, page and wake outcomes, saved context | Scheduler |
 | Mapping intervals and marks, private user page tables and their charge, end mark, page waiters and per-space word waiters | Space. The hardware still accesses entries atomically. |
 | Root registry, shared tables, frame and backing allocation | `MEMORY` |
-| Both native ends, logical counts, queues, carries, waiters, watcher heads, call IDs and phases | Pair |
+| Both native ends, logical counts, queues, carries, waiter lists, watcher presence, call IDs and phases | Pair |
 | Arming, source membership and global-source count, watcher nodes, timers, ready order, close bit and waiters | Set. Also hold the source owner for linked watcher changes. |
 | `USED_ENTRIES`, `Process.set_entries`, `Process.closing_sets`, closed-list link `WaitSet::next`, `UNSETTLED`, shared word starts | `OBJECTS`. The closed-list lock still guards its head and tail. |
 | `PAYLOAD_BYTES`, `NEXT_LABEL` | Their atomic counters |
@@ -99,7 +99,10 @@ and a possible final release use `OBJECTS` and the applicable owners.
 Global native send, receive, and call acquire Process, Space, and Pair
 in that order. The same Pair guard spans the last queue or call check,
 the copy and the commit. The global path drops Pair and Space before
-publishing wakes. Waiter and watcher publication still use `OBJECTS`.
+publishing wait-set notifications. Native waiter lists drain under Pair,
+including on retirement. The legacy lists and the wait-set source list
+remain under `OBJECTS`. The list's presence flag lives in Pair and covers
+paused entries too.
 The release driver drains a detached ring outside Pair and restores the
 empty backing under Pair if an end survives. Keeping one
 end keeps both rings and the pair control charged to their original job.

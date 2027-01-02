@@ -174,7 +174,8 @@ fn kills_in_waits(c: &mut Checks) {
                 name: "in object_wait at a channel",
                 proxy,
                 is_wait: |block| block == Block::Message { deadline: FOREVER },
-                registered: 3,
+                // Writable and closed share the peer's link.
+                registered: 2,
             }
         },
         || {

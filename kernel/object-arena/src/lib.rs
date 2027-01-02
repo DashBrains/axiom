@@ -415,7 +415,7 @@ impl<T, const SLABS: usize, const SLOTS: usize> Arena<T, SLABS, SLOTS> {
     pub fn release_with(
         &mut self,
         id: ObjectId,
-        before_retire: impl FnOnce(&T),
+        before_retire: impl FnOnce(&mut T),
     ) -> Result<Option<T>, ArenaError> {
         let slot = self.slot_mut(id.index()).ok_or(ArenaError::Stale)?;
         let Slot::Live {

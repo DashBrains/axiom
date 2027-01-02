@@ -36,7 +36,7 @@ use object_arena::ObjectId;
 use super::word::{self, Key, WordEnd, WordWait};
 use super::{Object, ObjectArena, with_objects};
 use crate::ipc::Interest;
-use crate::scheduler::{self, Block, ThreadPlace, ThreadSet, WaitList, clock};
+use crate::scheduler::{self, Block, ThreadPlace, WaitList, clock};
 
 /// No deadline for a wait.
 pub(crate) const NEVER: u64 = u64::MAX;
@@ -72,7 +72,7 @@ impl From<AxiomError> for Pause {
 }
 
 /// What a thread waits for at one object.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
     /// A change of a channel endpoint.
     Channel(Interest),
@@ -190,17 +190,27 @@ impl Wait {
         let _ = self.register_link(arena, target);
     }
 
-    fn register_link(
+    fn register_link(&mut self, arena: &mut ObjectArena, target: (ObjectId, Event)) -> Option<u8> {
+        self.register_at(target, |link| register_wait_list(arena, target, link))
+    }
+
+    pub(crate) fn register_channel(
         &mut self,
-        arena: &mut ObjectArena,
-        (object, event): (ObjectId, Event),
+        (id, interest): (ObjectId, Interest),
+        list: &mut WaitList,
+    ) {
+        let _ = self.register_at((id, Event::Channel(interest)), |(place, link)| {
+            list.push_back((place, link, scheduler::current_thread()));
+            true
+        });
+    }
+
+    fn register_at(
+        &mut self,
+        target: (ObjectId, Event),
+        register: impl FnOnce((ThreadPlace, usize)) -> bool,
     ) -> Option<u8> {
-        if !matches!(event, Event::Channel(_))
-            && self.registered != 0
-            && self.registrations.iter().flatten().any(|&(id, kind)| {
-                id == object && core::mem::discriminant(&kind) == core::mem::discriminant(&event)
-            })
-        {
+        if self.registered != 0 && self.registrations.contains(&Some(target)) {
             return None;
         }
         let Some((link, free)) = self
@@ -211,17 +221,8 @@ impl Wait {
         else {
             panic!("a wait names more objects than a call can");
         };
-
-        let registered = if matches!(event, Event::Channel(_)) {
-            with_waiters(arena, (object, event), |waiters| {
-                waiters.insert(self.place.index());
-            })
-            .is_some()
-        } else {
-            register_wait_list(arena, (object, event), (self.place, link))
-        };
-        if registered {
-            *free = Some((object, event));
+        if register((self.place, link)) {
+            *free = Some(target);
             self.registered += 1;
             return Some(u8::try_from(link).unwrap_or_else(|_| panic!("link index fits u8")));
         }
@@ -242,13 +243,7 @@ impl Wait {
                 continue;
             };
             has_word |= matches!(event, Event::Word);
-            if matches!(event, Event::Channel(_)) {
-                with_waiters(arena, (object, event), |waiters| {
-                    waiters.remove(self.place.index());
-                });
-            } else {
-                remove_wait_list(arena, (object, event), (self.place, link));
-            }
+            remove_wait_list(arena, (object, event), (self.place, link));
             remaining -= 1;
             if remaining == 0 {
                 break;
@@ -353,6 +348,9 @@ fn with_wait_list<R>(
     use_list: impl FnOnce(&mut WaitList) -> R,
 ) -> Option<R> {
     let list = match (arena.get_mut(object).ok()?, event) {
+        (Object::Channel(endpoint), Event::Channel(interest)) => {
+            return Some(endpoint.with_waiters(interest, use_list));
+        }
         (Object::AddressSpace(space), Event::Page) => {
             return Some(use_list(space.lock().waiters()));
         }
@@ -385,30 +383,10 @@ fn with_wait_list<R>(
     Some(use_list(list))
 }
 
-/// The `ThreadSet` of channel waiters at `object`. `None` if the object is gone.
-fn with_waiters<R>(
-    arena: &mut ObjectArena,
-    (object, event): (ObjectId, Event),
-    use_waiters: impl FnOnce(&mut ThreadSet) -> R,
-) -> Option<R> {
-    let (Object::Channel(endpoint), Event::Channel(interest)) =
-        (arena.get_mut(object).ok()?, event)
-    else {
-        return None;
-    };
-    Some(use_waiters(endpoint.waiters(interest)))
-}
-
 /// Wakes the threads that wait for `event` at `object`. Each registers again if it
 /// has to go on.
 pub(super) fn wake(arena: &mut ObjectArena, (object, event): (ObjectId, Event)) {
-    if matches!(event, Event::Channel(_)) {
-        if let Some(waiters) = with_waiters(arena, (object, event), core::mem::take) {
-            scheduler::wake(waiters);
-        }
-    } else {
-        with_wait_list(arena, (object, event), WaitList::wake_all);
-    }
+    with_wait_list(arena, (object, event), WaitList::wake_all);
 }
 
 /// The outcome of a wait for a page. A wake does not say which page arrived,

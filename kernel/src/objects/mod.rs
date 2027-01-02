@@ -363,7 +363,7 @@ impl ObjectArena {
 
     pub(crate) fn release(&mut self, id: ObjectId) -> Result<Option<Object>, ArenaError> {
         let Some(Charged { value, charge }) = self.objects.release_with(id, |record| {
-            if let Object::Channel(end) = &record.value {
+            if let Object::Channel(end) = &mut record.value {
                 end.mark_closed();
             }
         })?
@@ -1220,16 +1220,17 @@ pub(crate) fn take_handle(
     #[cfg(feature = "test-smp-ipc")]
     let ticket = pair.as_ref().map(|(pair, _)| pair.ticket());
     handles.close(handle)?;
-    if let Some((owner, local)) = owner {
-        if kind == ObjectKind::Channel
-            && rights.contains(Rights::READ)
-            && let Some((pair, _)) = &pair
-        {
-            ipc::calls::revoke(arena, pair, (local, handle));
-        }
-        wait_set::forget(arena, owner, (handle, id));
+    if let Some((_, local)) = owner
+        && kind == ObjectKind::Channel
+        && rights.contains(Rights::READ)
+        && let Some((pair, _)) = &pair
+    {
+        ipc::calls::revoke(arena, pair, (local, handle));
     }
     let Some((mut pair, peer)) = pair.take() else {
+        if let Some((owner, _)) = owner {
+            wait_set::forget(arena, owner, (handle, id));
+        }
         return Ok((HandleRef::new(id, rights), None, Rights::NONE));
     };
     let lost = match action {
@@ -1250,18 +1251,20 @@ pub(crate) fn take_handle(
         }
     };
     let queue = pair.lose_rights((id, peer), (lost, None));
-    let lost = if pair.here().writers == 0 {
-        lost
-    } else {
-        lost.difference(Rights::WRITE)
-    };
+    let lost = pair.last_rights_lost(lost);
+    if matches!(action, TakeHandle::Close) {
+        pair.wake_loss(lost);
+    }
     #[cfg(feature = "test-smp-ipc")]
     if let Some(ticket) = ticket {
         pair.check_commit(ticket);
     }
     drop(pair);
+    if let Some((owner, _)) = owner {
+        wait_set::forget(arena, owner, (handle, id));
+    }
     if matches!(action, TakeHandle::Close) {
-        ipc::tell_loss(arena, id, lost);
+        ipc::signal_loss(arena, peer, lost);
     }
     Ok((HandleRef::bare(id), queue, lost))
 }

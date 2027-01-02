@@ -1551,10 +1551,6 @@ fn wake_places_with(places: &[ThreadPlace], mut before_wake: impl FnMut(&mut Slo
 }
 
 /// Wakes one thread if its slot still holds `place`'s exact generation.
-#[cfg_attr(
-    not(feature = "qemu-test"),
-    expect(dead_code, reason = "used by generation tests")
-)]
 pub(crate) fn wake_place(place: ThreadPlace) {
     wake_places(&[place]);
 }

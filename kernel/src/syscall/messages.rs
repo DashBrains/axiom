@@ -18,7 +18,7 @@ use crate::objects::jobs::IpcPayer;
 use crate::objects::wait::{CallError, NEVER};
 use crate::objects::{
     self, HandleRef, Object, ObjectArena, ProcessHandles, ProcessLocal, TakeHandle, arena_error,
-    conditions::changed, drop_reference,
+    drop_reference, wait_set::signal,
 };
 use crate::process;
 
@@ -356,7 +356,7 @@ fn send_round(
     if let Some(thread) = recipient {
         calls::wake(round.arena, thread);
     } else if reply.is_none() {
-        changed(round.arena, route.peer, Conditions::READABLE);
+        signal(round.arena, route.peer, Conditions::READABLE);
     }
     Ok(())
 }
@@ -714,9 +714,10 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
         }
         #[cfg(feature = "test-smp-ipc")]
         pair.check_commit(ticket);
+        pair.here_mut().wake(ipc::Interest::Room);
         drop(pair);
         drop(space);
-        changed(round.arena, sender, Conditions::WRITABLE);
+        signal(round.arena, sender, Conditions::WRITABLE);
         Ok(0)
     })
 }

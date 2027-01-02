@@ -12,7 +12,7 @@ use object_arena::ObjectId;
 use super::wait::{self, Event};
 use super::{Object, ObjectArena, ThreadLife, arena_error, device, fault_port, wait_set};
 use crate::devices;
-use crate::ipc::{self, Interest};
+use crate::ipc::{self, Interest, LockedEnd};
 use crate::process;
 
 /// One condition of an object, as it is in this hold.
@@ -54,9 +54,17 @@ pub(crate) fn watches(
     id: ObjectId,
     conditions: Conditions,
 ) -> Result<[Option<Watch>; Conditions::EACH.len()], AxiomError> {
+    watches_in(arena, (id, conditions), None)
+}
+
+pub(crate) fn watches_in(
+    arena: &ObjectArena,
+    (id, conditions): (ObjectId, Conditions),
+    pair: Option<&LockedEnd<'_>>,
+) -> Result<[Option<Watch>; Conditions::EACH.len()], AxiomError> {
     let mut watches = [None; Conditions::EACH.len()];
     for (condition, watch) in conditions.iter().zip(watches.iter_mut()) {
-        *watch = Some(look(arena, id, condition)?);
+        *watch = Some(look(arena, (id, condition), pair)?);
     }
     Ok(watches)
 }
@@ -99,32 +107,39 @@ fn place(object: &Object, id: ObjectId, condition: Conditions) -> Option<(Object
 /// # Errors
 ///
 /// `Unsupported` if the object does not have it.
-fn look(arena: &ObjectArena, id: ObjectId, condition: Conditions) -> Result<Watch, AxiomError> {
+fn look(
+    arena: &ObjectArena,
+    (id, condition): (ObjectId, Conditions),
+    pair: Option<&LockedEnd<'_>>,
+) -> Result<Watch, AxiomError> {
     let object = arena.get(id).map_err(arena_error)?;
     let mut value = 0;
-    let holds = match (object, condition) {
-        (Object::Channel(end), Conditions::READABLE) => ipc::readable(arena, end),
-        (Object::Channel(end), Conditions::WRITABLE) => ipc::writable(arena, end),
+    let holds = match (object, condition, pair) {
+        (Object::Channel(_), condition, Some(pair)) => pair
+            .condition_holds(condition)
+            .ok_or(AxiomError::Unsupported)?,
+        (Object::Channel(end), Conditions::READABLE, None) => ipc::readable(arena, end),
+        (Object::Channel(end), Conditions::WRITABLE, None) => ipc::writable(arena, end),
         // An old channel has no single reader that could be lost.
-        (Object::Channel(end), Conditions::CLOSED) if end.is_native() => {
+        (Object::Channel(end), Conditions::CLOSED, _) if end.is_native() => {
             !ipc::peer_has_reader(arena, end)
         }
-        (Object::Process(_), Conditions::SETTLED) => process::is_settled(arena, id),
-        (Object::Thread(thread), Conditions::SETTLED) => {
+        (Object::Process(_), Conditions::SETTLED, _) => process::is_settled(arena, id),
+        (Object::Thread(thread), Conditions::SETTLED, _) => {
             let [thread] = thread.as_ref();
             matches!(thread.state, ThreadLife::Stopped(_))
         }
-        (Object::FaultPort(_), Conditions::READABLE) => fault_port::is_readable(arena, id),
-        (Object::FaultPort(port), Conditions::CLOSED) => port.is_drained(),
-        (Object::Device(_), Conditions::SETTLED) => device::is_settled(arena, id)?,
+        (Object::FaultPort(_), Conditions::READABLE, _) => fault_port::is_readable(arena, id),
+        (Object::FaultPort(port), Conditions::CLOSED, _) => port.is_drained(),
+        (Object::Device(_), Conditions::SETTLED, _) => device::is_settled(arena, id)?,
         // Only a wait set asks for this and for the next one.
-        (Object::Interrupt(interrupt), Conditions::READABLE) => {
+        (Object::Interrupt(interrupt), Conditions::READABLE, _) => {
             let news = interrupt.news();
             value = news.unwrap_or(0);
             news.is_some()
         }
         // `NET` comes after `OBJECTS`.
-        (Object::NetDevice(_), Conditions::READABLE) => devices::net::ready(),
+        (Object::NetDevice(_), Conditions::READABLE, _) => devices::net::ready(),
         _ => return Err(AxiomError::Unsupported),
     };
 

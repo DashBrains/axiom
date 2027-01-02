@@ -49,6 +49,9 @@ pub trait Store {
     /// exists.
     fn watchers(&mut self, id: ObjectId) -> &mut Watchers;
 
+    /// The source lost its last watcher.
+    fn last_unlinked(&mut self, _id: ObjectId) {}
+
     /// The threads that wait on the set `id` have to look at it again.
     fn wake(&mut self, id: ObjectId);
 }

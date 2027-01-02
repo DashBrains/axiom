@@ -22,8 +22,8 @@ use crate::ipc::{
     calls::{self, Backing, Call, Entries, Phase},
 };
 use crate::objects::jobs::{IpcCharge, IpcPayer, IpcRecord, IpcUsage};
-use crate::objects::wait::{CallError, Event};
-use crate::objects::{self, ObjectArena, arena_error, conditions::changed, drop_reference};
+use crate::objects::wait::CallError;
+use crate::objects::{self, ObjectArena, arena_error, drop_reference, wait_set::signal};
 use crate::process::with_handle_state;
 use crate::scheduler::Block;
 
@@ -317,7 +317,7 @@ fn request_round(
     drop(pair);
     drop(space);
     wake_moves(round, caller, (input.requests, &transfers, effects));
-    changed(round.arena, route.peer, Conditions::READABLE);
+    signal(round.arena, route.peer, Conditions::READABLE);
     #[cfg(any(feature = "test-ipc", feature = "test-netd", feature = "test-services"))]
     crate::tests::after_call_commit(round.arena, caller, thread);
     Ok(thread)
@@ -399,7 +399,7 @@ fn allocate_reply(
 /// here on only the record of the call and its deadline count.
 #[inline(never)]
 fn reply_round(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<(), Stop> {
-    let call = calls::get(round.arena, thread);
+    let mut call = calls::get(round.arena, thread);
     match call.phase {
         Phase::Arrived(_) => {
             drop(call);
@@ -415,10 +415,9 @@ fn reply_round(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Res
 
     // The reply wakes this thread itself, because it finds the call by its entry.
     let (peer, deadline) = (call.peer, call.deadline);
-    drop(call);
     round
         .wait
-        .register(round.arena, (peer, Event::Channel(Interest::CallPeer)));
+        .register_channel((peer, Interest::CallPeer), call.peer_waiters());
     Err(Stop::Event(Block::Message { deadline }))
 }
 
