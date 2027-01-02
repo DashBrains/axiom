@@ -577,9 +577,9 @@ impl Probe {
 fn take_reader(peer: &Proxy, reader: Handle) -> Handle {
     let peer = process::object_id(peer.process()).expect("peer id");
     objects::with_objects(|arena, kernel| {
-        process::with_handles(arena, peer, |_, handles| {
+        process::with_handles(arena, peer, |arena, handles| {
             let (kind, rights, id) = handles.resolve(reader)?;
-            handles.close(reader)?;
+            handles.close(arena, reader)?;
             kernel.insert(Access::new(kind, rights), id)
         })
         .expect("move the reader")

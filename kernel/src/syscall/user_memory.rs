@@ -198,6 +198,10 @@ enum Presence {
 }
 
 impl<'a> UserMemory<'a> {
+    pub(super) const fn has_running_space(&self) -> bool {
+        self.anchor.is_some()
+    }
+
     pub(super) fn local(space: ObjectId, anchor: &'a Lock<SpaceState>) -> Self {
         Self::new(space, Some(anchor), (NEVER, None))
     }

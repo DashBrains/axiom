@@ -283,6 +283,27 @@ struct CachedBinding {
     binding: NativeBinding,
 }
 
+struct PreparedReference {
+    handle: Handle,
+    end: ObjectId,
+    borrower: Option<ObjectId>,
+}
+
+impl PreparedReference {
+    fn matches(&self, (handle, end): (Handle, ObjectId)) -> bool {
+        self.handle == handle && self.end == end
+    }
+
+    fn evict(self, arena: &mut ObjectArena) {
+        if self.borrower.is_none() {
+            assert!(
+                matches!(arena.release(self.end), Ok(None)),
+                "an idle spare must still have its table reference"
+            );
+        }
+    }
+}
+
 #[cfg(feature = "test-msg-call")]
 static CACHE_HITS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "test-msg-call")]
@@ -297,6 +318,7 @@ pub(crate) fn cache_counts() -> (usize, usize) {
 #[derive(Default)]
 pub(crate) struct ProcessHandles {
     bindings: [Cell<Option<CachedBinding>>; BINDINGS],
+    prepared: [Option<PreparedReference>; BINDINGS],
     backing: Option<Box<[Backing; 1]>>,
     #[cfg(feature = "qemu-test")]
     refuse_growth: bool,
@@ -306,6 +328,7 @@ impl ProcessHandles {
     pub(crate) const fn empty() -> Self {
         Self {
             bindings: [const { Cell::new(None) }; BINDINGS],
+            prepared: [const { None }; BINDINGS],
             backing: None,
             #[cfg(feature = "qemu-test")]
             refuse_growth: false,
@@ -373,10 +396,86 @@ impl ProcessHandles {
     }
 
     fn binding_slot(&self, handle: Handle) -> &Cell<Option<CachedBinding>> {
-        let index = usize::from(handle.index()) % BINDINGS;
         self.bindings
-            .get(index)
+            .get(Self::binding_index(handle))
             .unwrap_or_else(|| panic!("cache index"))
+    }
+
+    fn binding_index(handle: Handle) -> usize {
+        usize::from(handle.index()) % BINDINGS
+    }
+
+    fn prepared_slot(&mut self, handle: Handle) -> &mut Option<PreparedReference> {
+        self.prepared
+            .get_mut(Self::binding_index(handle))
+            .unwrap_or_else(|| panic!("prepared reference index"))
+    }
+
+    /// The caller has checked the exact live entry and holds Process.
+    pub(crate) fn has_idle_reference(&self, binding: (Handle, ObjectId)) -> bool {
+        self.prepared
+            .get(Self::binding_index(binding.0))
+            .and_then(Option::as_ref)
+            .is_some_and(|entry| entry.matches(binding) && entry.borrower.is_none())
+    }
+
+    /// Records a committed call's reference. A concurrent call on the same
+    /// binding owns a fresh reference and leaves its predecessor's loan alone.
+    pub(crate) fn lend_reference(
+        &mut self,
+        arena: &mut ObjectArena,
+        (binding, thread): ((Handle, ObjectId), ObjectId),
+    ) {
+        let slot = self.prepared_slot(binding.0);
+        if let Some(entry) = slot.as_mut().filter(|entry| entry.matches(binding)) {
+            entry.borrower.get_or_insert(thread);
+            return;
+        }
+        let entry = PreparedReference {
+            handle: binding.0,
+            end: binding.1,
+            borrower: Some(thread),
+        };
+        if let Some(previous) = slot.replace(entry) {
+            previous.evict(arena);
+        }
+    }
+
+    /// Returns a loan after the call gave up its Pair owner. An evicted
+    /// loan still belongs to the call and must take the regular release path.
+    pub(crate) fn return_reference(
+        &mut self,
+        binding: (Handle, ObjectId),
+        thread: ObjectId,
+    ) -> bool {
+        let slot = self.prepared_slot(binding.0);
+        let Some(entry) = slot.as_mut() else {
+            return false;
+        };
+        if !entry.matches(binding) || entry.borrower != Some(thread) {
+            return false;
+        }
+        entry.borrower = None;
+        true
+    }
+
+    pub(super) fn discard_prepared(&mut self, arena: &mut ObjectArena) {
+        for entry in self.prepared.iter_mut().filter_map(Option::take) {
+            assert!(entry.borrower.is_none(), "teardown still has a call loan");
+            entry.evict(arena);
+        }
+    }
+
+    #[cfg(feature = "job-recount")]
+    pub(super) fn recount_prepared(&self, arena: &ObjectArena) {
+        for entry in self.prepared.iter().flatten() {
+            assert!(
+                self.resolve(entry.handle).is_ok_and(|(kind, _, end)| {
+                    kind == ObjectKind::Channel && end == entry.end
+                }) && arena.references(entry.end).is_ok_and(|count| count >= 2),
+                "a spare and its handle each retain the exact arena end"
+            );
+        }
     }
 
     fn cached_binding(
@@ -510,7 +609,28 @@ impl ProcessHandles {
         handle
     }
 
-    pub(crate) fn close(&mut self, handle: Handle) -> Result<ObjectId, AxiomError> {
+    pub(crate) fn close(
+        &mut self,
+        arena: &mut ObjectArena,
+        handle: Handle,
+    ) -> Result<ObjectId, AxiomError> {
+        let slot = self.prepared_slot(handle);
+        if slot.as_ref().is_some_and(|entry| entry.handle == handle)
+            && let Some(entry) = slot.take()
+        {
+            entry.evict(arena);
+        }
+        self.close_unpublished(handle)
+    }
+
+    /// An insert rolled back in its own round has no prepared reference.
+    pub(super) fn close_unpublished(&mut self, handle: Handle) -> Result<ObjectId, AxiomError> {
+        debug_assert!(
+            !self
+                .prepared_slot(handle)
+                .as_ref()
+                .is_some_and(|entry| entry.handle == handle)
+        );
         let backing = self.backing_mut().ok_or(AxiomError::InvalidHandle)?;
         if backing.withdrawals.capacity() != 0 {
             let (kind, rights, object) = backing.table.resolve(handle)?;

@@ -566,7 +566,8 @@ fn close_fault_ports(arena: &mut ObjectArena, id: ObjectId) {
 /// endpoint's counts together.
 fn withdraw(arena: &mut ObjectArena, id: ObjectId) {
     let control = alloc::sync::Arc::clone(&process(arena, id).control);
-    let handles = &control.lock().handles;
+    let handles = &mut control.lock().handles;
+    handles.discard_prepared(arena);
     let entries = |kind| {
         (0..handles.withdrawal_limit())
             .filter_map(|index| handles.withdrawal_at(index))
@@ -666,7 +667,8 @@ fn release_handle(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Releas
 
 fn close_entry(arena: &mut ObjectArena, id: ObjectId, (handle, object): (Handle, ObjectId)) {
     // Stopping the last thread already took back its call (S8).
-    let result = process(arena, id).lock_handles().handles.close(handle);
+    let control = alloc::sync::Arc::clone(&process(arena, id).control);
+    let result = control.lock().handles.close(arena, handle);
     assert_eq!(result, Ok(object), "a handle that the walk just found");
 }
 

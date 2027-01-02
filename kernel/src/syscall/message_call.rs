@@ -286,9 +286,16 @@ fn request_round(
         round.handles.ensure(round.arena, reply.capacity)?;
     }
 
-    round.arena.retain(end).map_err(arena_error)?;
+    let binding = (input.handle, end);
+    let prepare_reference = round.memory.has_running_space();
+    let retain = !prepare_reference || !round.handles.has_idle_reference(binding);
+    if retain {
+        round.arena.retain(end).map_err(arena_error)?;
+    }
     if let Err(error) = retain_copies(round.arena, input.requests, carried) {
-        drop_reference(round.arena, end);
+        if retain {
+            drop_reference(round.arena, end);
+        }
         return Err(error.into());
     }
 
@@ -296,10 +303,15 @@ fn request_round(
         for copied in copied_ids(input.requests, carried) {
             drop_reference(round.arena, copied);
         }
-        drop_reference(round.arena, end);
+        if retain {
+            drop_reference(round.arena, end);
+        }
         return Err(AxiomError::TimedOut.into());
     }
 
+    if prepare_reference {
+        round.handles.lend_reference(round.arena, (binding, thread));
+    }
     let cleanup = round.local.reply_cleanup(thread);
     assert!(cleanup.is_none(), "thread already registered call cleanup");
     let cleanup = cleanup.insert(CallCleanup {
@@ -614,9 +626,25 @@ fn finish(caller: ObjectId, thread: ObjectId, continuation: Result<(), Fallback>
     #[cfg(feature = "test-smp-holds")]
     crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Release);
     // The reply backing and its charge leave before the logical references.
+    let handle = owner.handle();
     drop(owner);
 
-    for reference in references.into_iter().flatten() {
+    let [Some(end), transfers @ ..] = references else {
+        panic!("call cleanup has no endpoint reference");
+    };
+    let returned = RunningClaim::current()
+        .matching(caller)
+        .is_some_and(|running| {
+            running
+                .process
+                .lock()
+                .handles
+                .return_reference((handle, end.id()), thread)
+        });
+    if !returned {
+        objects::release_handle(end);
+    }
+    for reference in transfers.into_iter().flatten() {
         objects::release_handle(reference);
     }
 }

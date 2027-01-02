@@ -419,9 +419,15 @@ pub(crate) fn revoke(pair: &mut LockedEnd<'_>, (local, handle): (&ProcessLocal, 
 }
 
 pub(crate) struct DetachedCall {
-    _owner: Active,
+    owner: Active,
     #[cfg(feature = "job-recount")]
     _activity: super::recount::Detached,
+}
+
+impl DetachedCall {
+    pub(crate) const fn handle(&self) -> Handle {
+        self.owner.handle
+    }
 }
 
 /// Detaches the owner under Process and Pair, leaving an ID with no live
@@ -461,7 +467,7 @@ pub(crate) fn take(
         state.handles.cancel_reserved(token);
     }
     Some(DetachedCall {
-        _owner: cleanup.call,
+        owner: cleanup.call,
         #[cfg(feature = "job-recount")]
         _activity: super::recount::Detached::new(),
     })
