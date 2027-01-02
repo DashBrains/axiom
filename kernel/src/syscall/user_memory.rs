@@ -198,6 +198,10 @@ enum Presence {
 }
 
 impl<'a> UserMemory<'a> {
+    pub(super) fn local(space: ObjectId, anchor: &'a Lock<SpaceState>) -> Self {
+        Self::new(space, Some(anchor), (NEVER, None))
+    }
+
     fn new(
         space: ObjectId,
         anchor: Option<&'a Lock<SpaceState>>,
@@ -264,6 +268,16 @@ impl<'a> UserMemory<'a> {
             memory: self,
             state: self.state_in(arena)?,
         })
+    }
+
+    pub(super) fn lock_local(&self) -> LockedSpace<'_> {
+        let anchor = self
+            .anchor
+            .unwrap_or_else(|| panic!("local copy requires a claim"));
+        LockedSpace {
+            memory: self,
+            state: anchor.lock(),
+        }
     }
 
     fn check_pages<D: Direction>(
@@ -442,6 +456,10 @@ pub(super) struct LockedSpace<'a> {
 }
 
 impl<'a> LockedSpace<'a> {
+    pub(super) fn check_live(&self) -> Result<(), AxiomError> {
+        self.state.check_live()
+    }
+
     pub(super) fn check<D: Direction>(
         &self,
         buffer: &UserBuffer<D>,

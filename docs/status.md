@@ -1,5 +1,28 @@
 # Axiom status
 
+## M44 object locks, step 6d. Local byte-only channel messages
+
+Complete. A running thread can send ordinary bytes or receive a
+handle-free front under Process, Space and one Pair. The cached binding
+uses the live handle and both generations. A watched side, refusal, or
+reply prefix restarts globally before any queue or output effect.
+The test recount fences local rounds and detached IPC refunds.
+
+The message syscall owns admission and replay. The handle table lends
+the binding. IPC owns the queue and recount, and the SMP fixture checks
+their races. ADR 0071 and the invariants record the owners.
+
+With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `tools/test-serial.sh`
+passed 26 cases in 47 boots per profile, with default debug info
+and with `--release`. `tools/ci.sh checks` passed. All five deliberate
+faults failed their assertions. The SMP test held Pair and `OBJECTS`
+while a disjoint pair completed send and receive.
+
+One-vCPU release TCG measured 3,369 instructions for the 32-byte pair
+(5,048 before), with zero `OBJECTS` holds. The call echo rose from
+18,654 to 18,837 instructions (0.98%). The longest measured 8 KiB Pair
+hold was 3,058 instructions. Local replies and parks are unstarted.
+
 ## M45 step 10a, part 2c-1a. Intrusive disk turns and removal of non-channel thread masks
 
 Complete. File and disk turns now use intrusive non-allocating FIFO `WaitList`

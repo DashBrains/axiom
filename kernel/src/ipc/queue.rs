@@ -248,6 +248,8 @@ impl DetachedQueue {
 
     pub(crate) fn link(&mut self, next: Option<Self>) {
         if let Backing::Native(record) = &mut self.0 {
+            #[cfg(feature = "job-recount")]
+            let _active = super::recount::Activity::enter();
             // Return the message bytes before closing any carried handle.
             for message in record.queue.slots.iter_mut().flatten() {
                 drop(core::mem::replace(&mut message.payload, Payload::EMPTY));

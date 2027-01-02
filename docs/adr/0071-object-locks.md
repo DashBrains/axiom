@@ -96,6 +96,13 @@ shared pair until both ends lose their last reference. Mark the peer side
 closed in that pair before retiring its directory slot. A local reader
 uses the protected control and the pair's peer state. Bare ID resolution
 and a possible final release use `OBJECTS` and the applicable owners.
+An ordinary native send with no transfers and a native receive with no
+handle capacity and a handle-free front can acquire Process, Space, and
+one Pair from a running claim and its cached binding. Both sides must
+be unwatched. Space protects the validated pages through the copy. The
+queue effect and its wakes share the Pair hold. Any refusal drops the
+guards and starts the global path, which owns error precedence and page
+waits.
 Global native send, receive, and call acquire Process, Space, and Pair
 in that order. The same Pair guard spans the last queue or call check,
 the copy and the commit. The global path drops Pair and Space before
@@ -139,7 +146,11 @@ Process end marks under the process lock and marks threads under the
 scheduler lock. A future job kill adds the Acquire checks on the retained
 ancestor chain. Unmapping keeps CR3 publication and remote confirmation
 before table reuse. Validate and copy own user pages under the space lock
-through their physical alias. Keep allocation and shared mapping global.
+through their physical alias. Keep heap growth and shared mapping global.
+An eligible send uses the existing heap. It stages the charge before
+Pair when its length precludes a reply, and after classification when
+its prefix could select a reply. Refusal returns the draft before replay.
+Receive frees the consumed payload after releasing the owners.
 
 Workers of one Linux service serialize their local kernel rounds on the
 service process lock. They can park independently and other processes

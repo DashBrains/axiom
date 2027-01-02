@@ -1119,6 +1119,8 @@ pub(crate) fn stats() -> Stats {
 /// Runs `f` with the arena and the kernel table, under the `OBJECTS` lock.
 /// Returns ids whose references `f` gave up, for `release` after the lock.
 pub(crate) fn with_objects<R>(f: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> R) -> R {
+    #[cfg(feature = "test-smp-ipc")]
+    crate::tests::smp_ipc::before_competing_lock();
     let mut objects = OBJECTS.lock();
     let Objects { arena, kernel, .. } = &mut *objects;
     f(arena, kernel)

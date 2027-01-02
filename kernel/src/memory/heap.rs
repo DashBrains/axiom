@@ -273,11 +273,17 @@ pub(crate) fn allocate_uninit<T>() -> Result<Box<MaybeUninit<T>>, AxiomError> {
 /// Reserves an empty byte buffer with exactly the capacity its owner priced.
 #[inline]
 pub(crate) fn allocate_bytes(capacity: usize) -> Result<Vec<u8>, AxiomError> {
+    provision(capacity, || try_allocate_bytes(capacity))
+}
+
+/// Reserves a buffer using the currently mapped heap extent.
+pub(crate) fn try_allocate_bytes(capacity: usize) -> Result<Vec<u8>, AxiomError> {
     if capacity == 0 {
         return Ok(Vec::new());
     }
     let layout = Layout::array::<u8>(capacity).map_err(|_| AxiomError::OutOfMemory)?;
-    let ptr = allocate_layout(layout)?;
+    // SAFETY: the byte layout has nonzero size.
+    let ptr = NonNull::new(unsafe { alloc(layout) }).ok_or(AxiomError::OutOfMemory)?;
 
     // SAFETY: the pointer is unique, its layout is Vec<u8>'s layout for this
     // capacity, and an empty vector does not require initialized bytes.

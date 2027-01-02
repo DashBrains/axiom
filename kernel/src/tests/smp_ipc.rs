@@ -27,8 +27,10 @@ use crate::tests::hooks::{registrations, resources, warm_up};
 use crate::tests::proxy::{DATA, Proxy, Sibling, raw, start_of};
 use crate::{console, objects, process};
 
+mod local;
 mod multi;
 
+pub(crate) use local::{before_competing_lock, before_local_admission};
 pub(crate) use multi::{pair_commit, peer_before_objects};
 
 static MULTI: AtomicBool = AtomicBool::new(false);
