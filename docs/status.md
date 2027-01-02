@@ -1,5 +1,27 @@
 # Axiom status
 
+## M45 step 10b, piece 3. Up to 256 threads in one process
+
+Complete. Replaced `ProcessLocal::threads` and `replies` (`objects/handles.rs`)
+with a growable 16-member chunk table capped at `PROCESS_THREADS = 256` until
+jobs add per-job quotas. Chunk 0 is prepaid in `CONTROL_BYTES`; growth chunks
+charge the process job, are checked by `jobs::assert_recount`, and refund in
+`reaper::release_settled` and `drop_unshared`. Call-cleanup slots are
+preallocated at thread creation so call commits allocate nothing. Each `Thread`
+carries `MemberIndex` and every indexed lookup checks `ObjectId`. `process::end`,
+`handles_changed`, `ports::publish`, and `calls::revoke` walk in 16-slot
+batches; `scheduler::mark_places` marks one batch per `SCHEDULER` hold. No new
+dependency is added.
+
+- Changed: `kernel/src/objects/{handles,mod,ports,reaper,fault_port,device,jobs}.rs`,
+  `kernel/src/process/{mod,usermode}.rs`, `kernel/src/scheduler/mod.rs`,
+  `kernel/src/devices/reset.rs`, `kernel/src/tests/`, `docs/adr/{0063,0067}*.md`,
+  `docs/{invariants,status}.md`.
+- Verification: `tools/check-layout.sh`, `cargo fmt --all --check`, `cargo deny check`,
+  workspace Clippy, host tests, and Clippy across touched kernel test features passed
+  on a Mac. Touched QEMU cases run locally; the full suite runs on the pull request.
+- Next: M45 step 10b, piece 4 not started.
+
 ## M45 step 10b, piece 2. Remove the 32-process cap and cap object watchers at 128
 
 Complete. Removed the fixed `MAX_UNSETTLED = 32` process cap (`process/mod.rs`,

@@ -207,7 +207,8 @@ pub(super) fn run() {
     unmap_whole_at_quota(&mut checks, baseline);
     // Last, because growing registries keep their installed backing.
     let after_roots = root_and_range_cross_old_limit(&mut checks, baseline);
-    scheduler_slab_growth_and_refusal(&mut checks, after_roots);
+    let after_slabs = scheduler_slab_growth_and_refusal(&mut checks, after_roots);
+    member_chunk_charges(&mut checks, after_slabs);
     checks.finish();
 }
 
@@ -1469,7 +1470,7 @@ fn root_and_range_cross_old_limit(checks: &mut Checks, baseline: Totals) -> Tota
     after
 }
 
-fn scheduler_slab_growth_and_refusal(checks: &mut Checks, baseline: Totals) {
+fn scheduler_slab_growth_and_refusal(checks: &mut Checks, baseline: Totals) -> Totals {
     use crate::scheduler;
 
     let before_cached = process::usermode::spare_stack_count();
@@ -1540,7 +1541,38 @@ fn scheduler_slab_growth_and_refusal(checks: &mut Checks, baseline: Totals) {
                 - before_cached * process::usermode::KERNEL_STACK_BYTES,
         ),
     };
+    let final_totals = assert_recount(PrivateBacking::default());
     checks
         .check("scheduler slab growth and failed-growth rollback keep exact charges")
-        .equals(assert_recount(PrivateBacking::default()), drained_expected);
+        .equals(final_totals, drained_expected);
+    final_totals
+}
+
+fn member_chunk_charges(checks: &mut Checks, baseline: Totals) {
+    let holder = UserContext::new().expect("holder process");
+    let pid = process::object_id(holder.handle()).expect("process id");
+    let make = || {
+        with_objects(|arena, _| {
+            process::create_thread((arena, None), (pid, pid), abi::process::Name::EMPTY)
+        })
+    };
+    let mut created: alloc::vec::Vec<_> = (0..15).map(|_| make().expect("chunk 0")).collect();
+    let at_16 = assert_recount(PrivateBacking::default());
+    created.push(make().expect("chunk 1"));
+    let at_17 = assert_recount(PrivateBacking::default());
+    assert!(
+        at_17.committed.memory
+            >= at_16.committed.memory + crate::objects::ProcessLocal::MEMBER_CHUNK_BYTES
+    );
+
+    with_objects(|arena, _| {
+        created
+            .into_iter()
+            .for_each(|t| process::stop_created(arena, pid, t))
+    });
+    drop(holder);
+    process::usermode::drain_spare_stacks();
+    checks
+        .check("member chunk charges grow at 17 threads and refund when the process is gone")
+        .equals(assert_recount(PrivateBacking::default()), baseline);
 }

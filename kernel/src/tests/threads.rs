@@ -20,6 +20,8 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
 use abi::channel::{CallRequest, FOREVER};
 use abi::conditions::Conditions;
 use abi::memory::MapRequest;
@@ -89,6 +91,7 @@ pub(super) fn run() {
         ),
         ("nor do files, children, and input", threads_beside::shared),
         ("nor do spawns beside the end", threads_beside::spawns),
+        ("nor does the growable member table", member_table),
     ] {
         group(&mut c);
         c.check(name)
@@ -887,4 +890,108 @@ fn thread_pointers(c: &mut Checks) {
     c.pass("and sees a new one directly after the call, and after a switch");
     c.pass("a refused value changes nothing");
     assert_eq!(to_usize(PointerRecord::SIZE), size_of::<PointerRecord>());
+}
+
+static WATCH_END_PROCESS: AtomicU32 = AtomicU32::new(0);
+static END_BATCH_CREATE_ERR: AtomicU64 = AtomicU64::new(0);
+
+/// Hook between two 16-member batches of `process::end`: attempts a concurrent
+/// `create_thread` to prove `ended` closes the gap.
+pub(crate) fn after_end_batch(
+    arena: &mut objects::ObjectArena,
+    id: object_arena::ObjectId,
+    chunk: usize,
+) {
+    if chunk == 0 && WATCH_END_PROCESS.swap(0, Ordering::AcqRel) == id.to_raw() {
+        let res = process::create_thread((arena, None), (id, id), abi::process::Name::EMPTY);
+        let code = res.map_or_else(|e| u64::from(e.code()), |_| 1);
+        END_BATCH_CREATE_ERR.store(code, Ordering::Release);
+    }
+}
+
+fn member_table(c: &mut Checks) {
+    let mut p = current();
+    let ((near, _), (call_end, _)) = (pair(&mut p, 64, 0), pair(&mut p, 64, 0));
+    let mut siblings: alloc::vec::Vec<_> = (0..19).map(|_| p.sibling()).collect();
+    let record = CallRequest {
+        request_bytes: DATA,
+        reply_bytes: DATA + 64,
+        info: DATA + 128,
+        request_length: 2,
+        ..CallRequest::default()
+    };
+    p.write(PATH_B, &record.encode());
+    if let Some([waiter, caller]) = siblings.get_mut(17..19) {
+        waiter.post(
+            syscall::OBJECT_WAIT,
+            msg::wait_args(near, Conditions::READABLE, FOREVER),
+        );
+        caller.post(
+            syscall::CHANNEL_CALL,
+            [raw(call_end), PATH_B, FOREVER, 0, 0],
+        );
+        assert!(waits_in(waiter.slot, is_message) && waits_in(caller.slot, is_message));
+        p.close(near).expect("close waited");
+        p.close(call_end).expect("close called");
+        c.check("handles_changed and calls::revoke reach chunk-1 threads")
+            .equals(
+                (waiter.finish(), caller.finish()),
+                (
+                    Err(AxiomError::InvalidHandle),
+                    Err(AxiomError::OutcomeUnknown),
+                ),
+            );
+    }
+    p.post(syscall::EXIT, [0; 5]);
+    c.check("process::end stops 20 live threads across two chunks")
+        .equals(p.end(), UserReturn::Exited(0));
+    drop(siblings);
+
+    let mut p = current();
+    let pid = process::object_id(p.process()).expect("process id");
+    let first = p.create_thread().expect("first");
+    let (index, old_id) = objects::with_objects(|arena, _| {
+        let id = process::process_ref(arena, pid)
+            .expect("p")
+            .lock_handles()
+            .handles
+            .resolve(first)
+            .expect("t")
+            .2;
+        (process::thread_ref(arena, id).expect("t").member_index, id)
+    });
+    p.close(first).expect("stop first");
+    let second = p.create_thread().expect("reuse slot");
+    let checked = objects::with_objects(|arena, _| {
+        let mut state = process::process_ref(arena, pid).expect("p").lock_handles();
+        let new_id = state.handles.resolve(second).expect("t").2;
+        let reused = process::thread_ref(arena, new_id).expect("t").member_index == index
+            && new_id != old_id;
+        (
+            reused,
+            state.local.reply_cleanup_at(index, old_id).is_none(),
+            !state
+                .local
+                .forget((index, old_id), objects::ThreadLife::Created),
+            state.local.reply_cleanup_at(index, new_id).is_some(),
+        )
+    });
+    c.check("a stale member index after slot reuse cannot touch the new owner")
+        .equals(checked, (true, true, true, true));
+    p.close(second).expect("close second");
+
+    let created: alloc::vec::Vec<_> = (0..17).map(|_| p.create_thread().expect("grow")).collect();
+    p.close(*created.first().expect("slot 1"))
+        .expect("free chunk 0 slot");
+    END_BATCH_CREATE_ERR.store(0, Ordering::Release);
+    WATCH_END_PROCESS.store(pid.to_raw(), Ordering::Release);
+    p.post(syscall::EXIT, [0; 5]);
+    c.check("process::end refuses a thread created between two 16-member batches")
+        .equals(
+            (p.end(), END_BATCH_CREATE_ERR.load(Ordering::Acquire)),
+            (
+                UserReturn::Exited(0),
+                u64::from(AxiomError::NotFound.code()),
+            ),
+        );
 }

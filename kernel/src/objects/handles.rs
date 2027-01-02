@@ -40,15 +40,113 @@ pub(crate) struct CallCleanup {
     pub(crate) slots: [Option<Handle>; abi::channel::MESSAGE_HANDLES],
 }
 
-pub(crate) struct ProcessLocal {
-    pub(crate) threads: [Option<ObjectId>; PROCESS_THREADS],
-    input_claim: Option<InputClaim>,
+pub(crate) const MEMBER_CHUNK: usize = 16;
+const MEMBER_CHUNKS: usize = PROCESS_THREADS / MEMBER_CHUNK;
+const _: () = assert!(PROCESS_THREADS.is_multiple_of(MEMBER_CHUNK));
+
+/// Slot index inside a process's member table; every indexed lookup checks the
+/// stored `ObjectId` so a late use cannot touch a new occupant of the slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MemberIndex(u16);
+
+impl MemberIndex {
+    pub(crate) const FIRST: Self = Self(0);
+
+    fn from_parts(chunk: usize, offset: usize) -> Self {
+        let raw = chunk * MEMBER_CHUNK + offset;
+        Self(u16::try_from(raw).unwrap_or_else(|_| panic!("member index fits u16")))
+    }
+
+    const fn parts(self) -> (usize, usize) {
+        (
+            self.0 as usize / MEMBER_CHUNK,
+            self.0 as usize % MEMBER_CHUNK,
+        )
+    }
+}
+
+struct MemberChunk {
+    threads: [Option<ObjectId>; MEMBER_CHUNK],
     /// One cleanup registration per member with a committed call.
-    replies: Box<[Option<CallCleanup>]>,
+    replies: [Option<CallCleanup>; MEMBER_CHUNK],
+}
+
+impl MemberChunk {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(never)]
+    fn allocate() -> Result<Box<Self>, AxiomError> {
+        let mut chunk = heap::provision(Self::BYTES, Box::<Self>::try_new_uninit)
+            .map_err(|_| AxiomError::OutOfMemory)?;
+        let ptr = chunk.as_mut_ptr();
+        // SAFETY: `ptr` points to uniquely owned uninitialized `MemberChunk` storage.
+        let threads = unsafe { &raw mut (*ptr).threads }
+            .cast::<[MaybeUninit<Option<ObjectId>>; MEMBER_CHUNK]>();
+        // SAFETY: `threads` is uniquely owned uninitialized storage.
+        unsafe { &mut *threads }.fill(MaybeUninit::new(None));
+        // SAFETY: `ptr` points to uniquely owned uninitialized `MemberChunk` storage.
+        let replies = unsafe { &raw mut (*ptr).replies }
+            .cast::<[MaybeUninit<Option<CallCleanup>>; MEMBER_CHUNK]>();
+        // SAFETY: `replies` is uniquely owned and disjoint from `threads`.
+        for entry in unsafe { &mut *replies } {
+            entry.write(None);
+        }
+        // SAFETY: both fields of `MemberChunk` were initialized above.
+        Ok(unsafe { chunk.assume_init() })
+    }
+}
+
+pub(crate) struct ProcessLocal {
+    chunks: [Option<Box<MemberChunk>>; MEMBER_CHUNKS],
+    installed: u8,
+    count: u16,
+    live_count: u16,
+    chunk_charge: Option<Charge>,
+    input_claim: Option<InputClaim>,
 }
 
 impl ProcessLocal {
-    pub(crate) const REPLY_BYTES: usize = PROCESS_THREADS * size_of::<Option<CallCleanup>>();
+    pub(crate) const INITIAL_MEMBER_BYTES: usize = MemberChunk::BYTES;
+    #[cfg(feature = "test-jobs-root")]
+    pub(crate) const MEMBER_CHUNK_BYTES: usize = MemberChunk::BYTES;
+
+    fn new(first: Box<MemberChunk>) -> Self {
+        let mut chunks = [const { None }; MEMBER_CHUNKS];
+        chunks[0] = Some(first);
+        Self {
+            chunks,
+            installed: 1,
+            count: 0,
+            live_count: 0,
+            chunk_charge: None,
+            input_claim: None,
+        }
+    }
+
+    fn installed_chunks_slice(&self) -> &[Option<Box<MemberChunk>>] {
+        self.chunks.get(..self.installed_chunks()).unwrap_or(&[])
+    }
+
+    fn find_entry(&self, target: Option<ObjectId>) -> Option<MemberIndex> {
+        for (c, chunk) in self.installed_chunks_slice().iter().enumerate() {
+            if let Some(chunk) = chunk.as_deref()
+                && let Some(o) = chunk.threads.iter().position(|e| *e == target)
+            {
+                return Some(MemberIndex::from_parts(c, o));
+            }
+        }
+        None
+    }
+
+    fn matching_chunk_mut(
+        &mut self,
+        index: MemberIndex,
+        thread: ObjectId,
+    ) -> Option<&mut MemberChunk> {
+        let (c, o) = index.parts();
+        let chunk = self.chunks.get_mut(c)?.as_deref_mut()?;
+        (chunk.threads.get(o).copied().flatten() == Some(thread)).then_some(chunk)
+    }
 
     pub(crate) fn claim_input(&mut self) {
         self.input_claim.get_or_insert_with(InputClaim::new);
@@ -60,39 +158,183 @@ impl ProcessLocal {
         }
     }
 
-    fn reply_slot(&self, thread: ObjectId) -> Option<usize> {
-        self.threads.iter().position(|entry| *entry == Some(thread))
+    pub(crate) fn has_member_room(&self) -> bool {
+        usize::from(self.count) < PROCESS_THREADS
+    }
+
+    pub(crate) fn ensure_member_slot(
+        &mut self,
+        arena: &mut ObjectArena,
+    ) -> Result<MemberIndex, AxiomError> {
+        if !self.has_member_room() {
+            return Err(AxiomError::OutOfMemory);
+        }
+        if let Some(free) = self.find_entry(None) {
+            return Ok(free);
+        }
+        let next = usize::from(self.installed);
+        if next >= MEMBER_CHUNKS {
+            return Err(AxiomError::OutOfMemory);
+        }
+        let charged = arena
+            .stage(MemberChunk::BYTES, MemberChunk::allocate)?
+            .commit(arena);
+        if let Some(slot) = self.chunks.get_mut(next) {
+            *slot = Some(charged.value);
+        }
+        self.installed = u8::try_from(next + 1).unwrap_or_else(|_| panic!("chunk count fits u8"));
+        match &mut self.chunk_charge {
+            Some(existing) => existing.merge(charged.charge),
+            None => self.chunk_charge = Some(charged.charge),
+        }
+        Ok(MemberIndex::from_parts(next, 0))
+    }
+
+    pub(crate) fn put_member(&mut self, index: MemberIndex, thread: ObjectId) {
+        let (c, o) = index.parts();
+        let chunk = self
+            .chunks
+            .get_mut(c)
+            .and_then(Option::as_deref_mut)
+            .unwrap_or_else(|| panic!("member chunk must be installed before insert"));
+        assert!(
+            chunk.threads.get(o).is_some_and(Option::is_none)
+                && chunk.replies.get(o).is_some_and(Option::is_none),
+            "member slot is already occupied"
+        );
+        if let Some(slot) = chunk.threads.get_mut(o) {
+            *slot = Some(thread);
+        }
+        self.count += 1;
+    }
+
+    pub(crate) fn mark_live(&mut self, index: MemberIndex, thread: ObjectId) -> bool {
+        let ok = self.matching_chunk_mut(index, thread).is_some();
+        self.live_count += u16::from(ok);
+        ok
+    }
+
+    pub(crate) fn live_count(&self) -> u32 {
+        u32::from(self.live_count)
+    }
+
+    pub(crate) fn installed_chunks(&self) -> usize {
+        usize::from(self.installed)
+    }
+
+    pub(crate) fn chunk_threads(&self, chunk: usize) -> [Option<ObjectId>; MEMBER_CHUNK] {
+        self.chunks
+            .get(chunk)
+            .and_then(Option::as_deref)
+            .map_or([None; MEMBER_CHUNK], |chunk| chunk.threads)
+    }
+
+    #[cfg(feature = "qemu-test")]
+    pub(crate) fn first_thread(&self) -> Option<ObjectId> {
+        self.installed_chunks_slice()
+            .iter()
+            .flatten()
+            .find_map(|c| c.threads.iter().copied().flatten().next())
+    }
+
+    #[cfg(feature = "test-threads")]
+    pub(crate) fn reply_cleanup_at(
+        &mut self,
+        index: MemberIndex,
+        thread: ObjectId,
+    ) -> Option<&mut Option<CallCleanup>> {
+        self.matching_chunk_mut(index, thread)?
+            .replies
+            .get_mut(index.parts().1)
     }
 
     pub(crate) fn reply_cleanup(&mut self, thread: ObjectId) -> &mut Option<CallCleanup> {
-        self.reply_slot(thread)
-            .and_then(|place| self.replies.get_mut(place))
+        let (c, o) = self
+            .find_entry(Some(thread))
+            .unwrap_or_else(|| panic!("a call lost its process membership"))
+            .parts();
+        let chunk = self.chunks.get_mut(c).and_then(Option::as_deref_mut);
+        chunk
+            .and_then(|chunk| chunk.replies.get_mut(o))
             .unwrap_or_else(|| panic!("a call lost its process membership"))
     }
 
     pub(crate) fn active_call(&self, thread: ObjectId) -> Option<&Active> {
-        Some(&self.replies.get(self.reply_slot(thread)?)?.as_ref()?.call)
+        let (c, o) = self.find_entry(Some(thread))?.parts();
+        let chunk = self.chunks.get(c)?.as_deref()?;
+        Some(&chunk.replies.get(o)?.as_ref()?.call)
     }
 
     pub(crate) fn active_calls(&self) -> impl Iterator<Item = &Active> {
-        self.replies.iter().flatten().map(|cleanup| &cleanup.call)
+        self.installed_chunks_slice()
+            .iter()
+            .flatten()
+            .flat_map(|chunk| chunk.replies.iter().flatten())
+            .map(|cleanup| &cleanup.call)
     }
 
-    pub(crate) fn forget(&mut self, thread: ObjectId) -> bool {
-        let Some((place, member)) = self
-            .threads
-            .iter_mut()
-            .enumerate()
-            .find(|(_, entry)| **entry == Some(thread))
-        else {
+    pub(crate) fn forget(
+        &mut self,
+        (index, thread): (MemberIndex, ObjectId),
+        state: super::ThreadLife,
+    ) -> bool {
+        let (_, o) = index.parts();
+        let Some(chunk) = self.matching_chunk_mut(index, thread) else {
             return false;
         };
         assert!(
-            self.replies.get(place).is_some_and(Option::is_none),
+            chunk.replies.get(o).is_some_and(Option::is_none),
             "stopped inside a call"
         );
-        *member = None;
+        if let Some(member) = chunk.threads.get_mut(o) {
+            *member = None;
+        }
+        self.count -= 1;
+        self.live_count -= u16::from(state == super::ThreadLife::Live);
         true
+    }
+
+    pub(crate) fn release_chunks(&mut self, arena: &mut ObjectArena) {
+        self.chunks.iter_mut().skip(1).for_each(|s| *s = None);
+        self.installed = 1;
+        if let Some(charge) = self.chunk_charge.take() {
+            arena.give_back(charge);
+        }
+    }
+
+    #[cfg(feature = "test-smp-holds")]
+    pub(crate) fn take_member(
+        &mut self,
+        (index, thread): (MemberIndex, ObjectId),
+    ) -> Option<ObjectId> {
+        let taken = self
+            .matching_chunk_mut(index, thread)?
+            .threads
+            .get_mut(index.parts().1)?
+            .take()?;
+        self.count -= 1;
+        Some(taken)
+    }
+
+    #[cfg(feature = "job-recount")]
+    pub(crate) fn recount_members(&self, arena: &ObjectArena) {
+        let (mut count, mut live) = (0u16, 0u16);
+        for chunk in self.installed_chunks_slice().iter().flatten() {
+            for &id in chunk.threads.iter().flatten() {
+                count += 1;
+                let is_live = crate::process::thread_ref(arena, id)
+                    .is_ok_and(|t| t.state == super::ThreadLife::Live);
+                live += u16::from(is_live);
+            }
+        }
+        assert_eq!((count, live), (self.count, self.live_count));
+        let charged = self.chunk_charge.as_ref().map_or(0, |c| c.usage().memory);
+        assert_eq!(charged, (self.installed_chunks() - 1) * MemberChunk::BYTES);
+    }
+
+    #[cfg(feature = "job-recount")]
+    pub(super) fn members_backing_bytes(&self) -> usize {
+        usize::from(self.installed) * MemberChunk::BYTES
     }
 }
 
@@ -103,7 +345,8 @@ struct ControlBacking {
     value: Lock<HandleState>,
 }
 
-pub(super) const CONTROL_BYTES: usize = size_of::<ControlBacking>() + ProcessLocal::REPLY_BYTES;
+pub(super) const CONTROL_BYTES: usize =
+    size_of::<ControlBacking>() + ProcessLocal::INITIAL_MEMBER_BYTES;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ControlAllocator;
@@ -130,35 +373,24 @@ unsafe impl Allocator for ControlAllocator {
 
 impl HandleState {
     pub(crate) fn allocate() -> Result<HandleControl, AxiomError> {
-        let mut replies = heap::provision(ProcessLocal::REPLY_BYTES, || {
-            Box::try_new_uninit_slice(PROCESS_THREADS)
-        })
-        .map_err(|_| AxiomError::OutOfMemory)?;
-        for entry in &mut replies {
-            entry.write(None);
-        }
+        let first_chunk = MemberChunk::allocate()?;
         let mut control =
             Arc::try_new_uninit_in(ControlAllocator).map_err(|_| AxiomError::OutOfMemory)?;
         let slot = Arc::get_mut(&mut control)
             .unwrap_or_else(|| panic!("fresh process control has one owner"));
-        // SAFETY: every entry was initialized to None above.
-        Self::init_control(slot, unsafe { replies.assume_init() });
+        Self::init_control(slot, first_chunk);
         // SAFETY: the unique control allocation was initialized above.
         Ok(unsafe { control.assume_init() })
     }
 
     #[inline(never)]
-    fn init_control(slot: &mut MaybeUninit<Lock<Self>>, replies: Box<[Option<CallCleanup>]>) {
+    fn init_control(slot: &mut MaybeUninit<Lock<Self>>, first_chunk: Box<MemberChunk>) {
         slot.write(Lock::new(
             LockName::Process,
             Self {
                 handles: ProcessHandles::empty(),
                 ended: false,
-                local: ProcessLocal {
-                    threads: [None; PROCESS_THREADS],
-                    input_claim: None,
-                    replies,
-                },
+                local: ProcessLocal::new(first_chunk),
             },
         ));
     }
@@ -173,7 +405,7 @@ impl HandleState {
     #[cfg(feature = "job-recount")]
     pub(super) fn backing_bytes(&self) -> usize {
         size_of::<ControlBacking>()
-            + size_of_val(self.local.replies.as_ref())
+            + self.local.members_backing_bytes()
             + self.handles.backing_bytes()
     }
 }

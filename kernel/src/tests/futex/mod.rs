@@ -556,7 +556,7 @@ const TIMED_OUT: Result<u64, AxiomError> = Err(AxiomError::TimedOut);
 fn all_threads(c: &mut Checks) {
     let mut pair = Pair::new();
     let mut waiters = Vec::new();
-    for _ in 1..objects::PROCESS_THREADS {
+    for _ in 1..(process::usermode::KERNEL_STACK_SLOTS / 2) {
         waiters.push(Waiter::parked(&mut pair.first, FIRST, SHARED));
         waiters.push(Waiter::parked(&mut pair.second, SECOND, SHARED));
     }

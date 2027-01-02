@@ -375,7 +375,7 @@ fn reap_thread(arena: &mut ObjectArena) -> bool {
     };
     process::forget_thread(arena, id, (thread, end));
 
-    if process::live_threads(arena, id).is_empty() {
+    if !process::has_live_threads(arena, id) {
         // The reason counts only if this thread left alone.
         process::end(arena, id, ProcessState::Finished(UserReturn::Exited(0)));
     }
@@ -743,6 +743,7 @@ fn release_settled(arena: &mut ObjectArena, id: ObjectId) {
     assert_eq!(alloc::sync::Arc::strong_count(&record.control), 1);
     assert_unwatched(&record.watchers);
     record.waiters.wake_all();
+    record.lock_handles().local.release_chunks(arena);
 
     if let Some(dropper) = record.teardown.dropped_by {
         let waiting = &mut process(arena, dropper).teardown;
@@ -763,7 +764,7 @@ pub(super) fn drop_handle(
     dropper: Option<ObjectId>,
 ) -> bool {
     let of_reaper = u32::from(process(arena, id).teardown.has_reference());
-    let others = process::live_threads(arena, id).len() + of_reaper;
+    let others = process::live_thread_count(arena, id) + of_reaper;
     if arena.references(id) != Ok(others + 1) {
         drop_reference(arena, id);
         return false;

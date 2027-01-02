@@ -1066,11 +1066,7 @@ fn thread_slot(id: ObjectId) -> usize {
         let thread = process
             .lock_handles()
             .local
-            .threads
-            .iter()
-            .flatten()
-            .next()
-            .copied()
+            .first_thread()
             .expect("a thread");
         arena
             .get(thread)

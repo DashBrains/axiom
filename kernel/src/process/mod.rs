@@ -44,9 +44,9 @@ use crate::objects::jobs::{Charged, Record, Staged};
 use crate::objects::page_fault::{self, Fault};
 use crate::objects::reaper::{self, Teardown};
 use crate::objects::{
-    self, HandleRef, HandleState, Object, ObjectArena, PROCESS_BYTES, PROCESS_THREADS, Process,
-    ProcessHandles, ProcessLocal, ProcessState, Thread, ThreadLife, arena_error, conditions,
-    drop_reference,
+    self, HandleRef, HandleState, MEMBER_CHUNK, MemberIndex, Object, ObjectArena, PROCESS_BYTES,
+    Process, ProcessHandles, ProcessLocal, ProcessState, Thread, ThreadLife, arena_error,
+    conditions, drop_reference,
 };
 use crate::scheduler::{self, NewThread, ThreadEnd, ThreadPlace, WaitList};
 use loader::LoadError;
@@ -770,9 +770,7 @@ fn publish_created(
             .handles
             .take()
             .unwrap_or_else(|| panic!("the process takes ownership of its handle table"));
-        if let Some(first) = state.local.threads.first_mut() {
-            *first = Some(thread);
-        }
+        state.local.put_member(MemberIndex::FIRST, thread);
         drop(state);
 
         let process = publish(registration.arena, process, (process_slot, space));
@@ -1041,6 +1039,7 @@ fn allocate_thread(
             slot: place.index(),
             first_entry: None,
             place,
+            member_index: MemberIndex::FIRST,
             stack_slot,
             state: ThreadLife::Created,
             is_foreign: mode == fault_port::Mode::Foreign,
@@ -1090,11 +1089,9 @@ pub(crate) fn create_thread(
     } else {
         fault_port::Mode::Native
     };
-    let place = local
-        .threads
-        .iter()
-        .position(Option::is_none)
-        .ok_or(AxiomError::OutOfMemory)?;
+    if !local.has_member_room() {
+        return Err(AxiomError::OutOfMemory);
+    }
 
     let limits = address_space(arena, id)?.limits();
     if !arena.has_free_slot() {
@@ -1114,6 +1111,7 @@ pub(crate) fn create_thread(
         }
     };
     let inserted = (|| {
+        let mut member_index = MemberIndex::FIRST;
         let mut thread = arena.ensure_slots(1, |arena| {
             let thread = new_thread(arena, (id, limits, mode), ((sched_place, stack.slot), name))?;
             if let Some(handles) = handles
@@ -1122,14 +1120,24 @@ pub(crate) fn create_thread(
                 arena.drop_unshared(Object::Thread(thread));
                 return Err(error);
             }
+            match local.ensure_member_slot(arena) {
+                Ok(index) => member_index = index,
+                Err(error) => {
+                    arena.drop_unshared(Object::Thread(thread));
+                    return Err(error);
+                }
+            }
             Ok(thread)
         })?;
         let [record] = thread.as_mut();
+        record.member_index = member_index;
         objects::fault_port::assign_owner(record);
-        arena.insert(Object::Thread(thread))
+        arena
+            .insert(Object::Thread(thread))
+            .map(|id| (id, member_index))
     })();
-    let thread = match inserted {
-        Ok(thread) => thread,
+    let (thread, member_index) = match inserted {
+        Ok(inserted) => inserted,
         Err(error) => {
             arena.cancel_scheduler_slot(sched_place, slot_reserved);
             arena.cancel_kernel_stack(stack.slot, stack_reserved);
@@ -1142,9 +1150,7 @@ pub(crate) fn create_thread(
     record.stack_charge = Some(stack_charge);
     record.slot_charge = Some(slot_charge);
 
-    if let Some(entry) = local.threads.get_mut(place) {
-        *entry = Some(thread);
-    }
+    local.put_member(member_index, thread);
     Ok(thread)
 }
 
@@ -1204,20 +1210,30 @@ pub(crate) fn stop_if_last_handle(arena: &mut ObjectArena, id: ObjectId) {
     }
 }
 
-/// Live generational thread places of one process (at most `PROCESS_THREADS`).
+/// Number of live threads of the process `id`.
+pub(crate) fn live_thread_count(arena: &ObjectArena, id: ObjectId) -> u32 {
+    process_ref(arena, id).map_or(0, |process| process.lock_handles().local.live_count())
+}
+
+/// Whether the process `id` has any live thread.
+pub(crate) fn has_live_threads(arena: &ObjectArena, id: ObjectId) -> bool {
+    live_thread_count(arena, id) != 0
+}
+
+/// Live generational thread places from one 16-member chunk.
 #[derive(Clone, Copy)]
-pub(crate) struct LiveThreads {
-    places: [ThreadPlace; PROCESS_THREADS],
+struct LiveBatch {
+    places: [ThreadPlace; MEMBER_CHUNK],
     len: usize,
 }
 
-impl LiveThreads {
-    pub(crate) const EMPTY: Self = Self {
-        places: [ThreadPlace::NONE; PROCESS_THREADS],
+impl LiveBatch {
+    const EMPTY: Self = Self {
+        places: [ThreadPlace::NONE; MEMBER_CHUNK],
         len: 0,
     };
 
-    fn from_members(arena: &ObjectArena, members: &[Option<ObjectId>; PROCESS_THREADS]) -> Self {
+    fn from_members(arena: &ObjectArena, members: &[Option<ObjectId>; MEMBER_CHUNK]) -> Self {
         let mut live = Self::EMPTY;
         for id in members.iter().flatten() {
             if let Ok(thread) = thread_ref(arena, *id)
@@ -1231,16 +1247,12 @@ impl LiveThreads {
         live
     }
 
-    pub(crate) fn as_slice(&self) -> &[ThreadPlace] {
+    fn as_slice(&self) -> &[ThreadPlace] {
         self.places.get(..self.len).unwrap_or(&[])
     }
 
-    pub(crate) const fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.len == 0
-    }
-
-    pub(crate) fn len(&self) -> u32 {
-        u32::try_from(self.len).unwrap_or_else(|_| panic!("process threads fit u32"))
     }
 
     fn remove(&mut self, target: ThreadPlace) {
@@ -1254,12 +1266,24 @@ impl LiveThreads {
     }
 }
 
-/// The generational places of the live threads of the process `id`.
-pub(crate) fn live_threads(arena: &ObjectArena, id: ObjectId) -> LiveThreads {
-    process_ref(arena, id).map_or(LiveThreads::EMPTY, |process| {
-        let members = process.lock_handles().local.threads;
-        LiveThreads::from_members(arena, &members)
-    })
+/// Visits the live thread places of the process `id` in batches of at most
+/// `MEMBER_CHUNK`, without placing a 256-entry array on the kernel stack.
+pub(crate) fn for_each_live_batch(
+    arena: &ObjectArena,
+    id: ObjectId,
+    mut f: impl FnMut(&[ThreadPlace]),
+) {
+    let chunks =
+        process_ref(arena, id).map_or(0, |process| process.lock_handles().local.installed_chunks());
+    for chunk in 0..chunks {
+        let members = process_ref(arena, id).map_or([None; MEMBER_CHUNK], |process| {
+            process.lock_handles().local.chunk_threads(chunk)
+        });
+        let live = LiveBatch::from_members(arena, &members);
+        if !live.is_empty() {
+            f(live.as_slice());
+        }
+    }
 }
 
 /// Tells the process `id` that a handle has left its table `handles`, or lost
@@ -1273,19 +1297,41 @@ pub(crate) fn handles_changed(
     (handles, local): (&ProcessHandles, &mut ProcessLocal),
 ) {
     local.update_input_claim(handles);
-    let mut to_wake = LiveThreads::from_members(arena, &local.threads);
-    if to_wake.is_empty() {
+    if local.live_count() == 0 {
         return;
     }
-    if let Ok(Object::AddressSpace(space)) =
-        address_space_id(arena, id).and_then(|space| arena.get(space).map_err(arena_error))
-    {
-        space
-            .lock()
-            .word_waiters()
-            .for_each(|place, _| to_wake.remove(place));
+
+    let space = address_space_id(arena, id)
+        .and_then(|space| arena.get(space).map_err(arena_error))
+        .ok()
+        .and_then(|object| {
+            if let Object::AddressSpace(space) = object {
+                Some(space)
+            } else {
+                None
+            }
+        });
+    for chunk in 0..local.installed_chunks() {
+        let members = local.chunk_threads(chunk);
+        let mut to_wake = LiveBatch::from_members(arena, &members);
+        if to_wake.is_empty() {
+            continue;
+        }
+        if let Some(space) = space
+            && members
+                .into_iter()
+                .flatten()
+                .any(|m| thread_ref(arena, m).is_ok_and(|t| t.word.is_some()))
+        {
+            space
+                .lock()
+                .word_waiters()
+                .for_each(|place, _| to_wake.remove(place));
+        }
+        if !to_wake.is_empty() {
+            scheduler::wake_places(to_wake.as_slice());
+        }
     }
-    scheduler::wake_places(to_wake.as_slice());
 }
 
 /// Immutable identity for the scheduler's runnable slot.
@@ -1331,31 +1377,44 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
         fault_port::end_process(arena, objects::fault_port::process_id(id));
     }
 
-    // By place, because a thread that stops leaves the list, and a copy of it is
-    // large for a kernel stack.
-    for place in 0..PROCESS_THREADS {
-        let Some(thread) = thread_at(arena, id, place) else {
-            continue;
-        };
-        let Ok(Thread { state, place, .. }) = thread_ref(arena, thread) else {
-            continue;
-        };
-        match state {
-            ThreadLife::Created => stop_created(arena, id, thread),
-            ThreadLife::Live => scheduler::mark_place(*place, ThreadEnd::WithProcess),
-            ThreadLife::Stopped(_) => {}
+    // By chunk of 16, because a thread that stops leaves the table and a full
+    // copy does not fit on the kernel stack. `ended = true` and `process.state`
+    // above stop any thread creation between batches.
+    let chunks =
+        process_ref(arena, id).map_or(0, |process| process.lock_handles().local.installed_chunks());
+    for chunk in 0..chunks {
+        let members = process_ref(arena, id).map_or([None; MEMBER_CHUNK], |process| {
+            process.lock_handles().local.chunk_threads(chunk)
+        });
+        let mut live = [ThreadPlace::NONE; MEMBER_CHUNK];
+        let mut len = 0;
+        for thread in members.into_iter().flatten() {
+            let Ok(Thread { state, place, .. }) = thread_ref(arena, thread) else {
+                continue;
+            };
+            match state {
+                ThreadLife::Created => stop_created(arena, id, thread),
+                ThreadLife::Live => {
+                    if let Some(slot) = live.get_mut(len) {
+                        *slot = *place;
+                        len += 1;
+                    }
+                }
+                ThreadLife::Stopped(_) => {}
+            }
         }
+        if let Some(places) = live.get(..len)
+            && !places.is_empty()
+        {
+            scheduler::mark_places(places, ThreadEnd::WithProcess);
+        }
+        #[cfg(feature = "test-threads")]
+        crate::tests::threads::after_end_batch(arena, id, chunk);
     }
 
-    if live_threads(arena, id).is_empty() {
+    if !has_live_threads(arena, id) {
         reaper::begin(arena, id);
     }
-}
-
-/// The thread at `place` in the list of the process `id`.
-pub(crate) fn thread_at(arena: &ObjectArena, id: ObjectId, place: usize) -> Option<ObjectId> {
-    let process = process_ref(arena, id).ok()?;
-    *process.lock_handles().local.threads.get(place)?
 }
 
 /// Takes a thread that has stopped, or never started, off the process `id`,
@@ -1366,8 +1425,13 @@ pub(crate) fn forget_thread(
     id: ObjectId,
     (thread, end): (ObjectId, ThreadEnd),
 ) {
-    let removed =
-        process_ref(arena, id).is_ok_and(|owner| owner.lock_handles().local.forget(thread));
+    let info = thread_ref(arena, thread)
+        .ok()
+        .map(|record| (record.member_index, record.state));
+    let removed = info.is_some_and(|(index, state)| {
+        process_ref(arena, id)
+            .is_ok_and(|owner| owner.lock_handles().local.forget((index, thread), state))
+    });
     if let Ok(stopped) = thread_mut(arena, thread) {
         assert!(stopped.word.is_none(), "a thread stopped inside a call");
         let was_created = stopped.state == ThreadLife::Created;
@@ -1604,8 +1668,7 @@ pub(crate) fn start_locked(arena: &mut ObjectArena, id: ObjectId) -> Result<(), 
     }
     let control = Arc::clone(&process.control);
     let mut owner = control.lock();
-    let first = owner.local.threads.first().copied().flatten();
-    let first = first.ok_or(AxiomError::Busy)?;
+    let first = owner.local.chunk_threads(0)[0].ok_or(AxiomError::Busy)?;
     let entry = thread_ref(arena, first)?
         .first_entry
         .ok_or(AxiomError::Busy)?;
@@ -1629,6 +1692,7 @@ pub(crate) fn start_thread(
     let &Thread {
         process,
         place,
+        member_index,
         stack_slot,
         state,
         limits,
@@ -1686,6 +1750,14 @@ pub(crate) fn start_thread(
         return Err(error);
     }
 
+    let marked = if let Some(target) = &mut target {
+        target.local.mark_live(member_index, id)
+    } else if let Some(own) = own {
+        own.mark_live(member_index, id)
+    } else {
+        panic!("self start lost its process guard")
+    };
+    assert!(marked, "started thread lost its process slot");
     fault_port::start(arena, objects::fault_port::thread_id(id));
     thread_mut(arena, id)?.state = ThreadLife::Live;
     let process = process_mut(arena, process)?;
@@ -1776,11 +1848,7 @@ fn first_thread(arena: &ObjectArena, id: ObjectId) -> Result<ObjectId, AxiomErro
     process_ref(arena, id)?
         .lock_handles()
         .local
-        .threads
-        .iter()
-        .flatten()
-        .next()
-        .copied()
+        .first_thread()
         .ok_or(AxiomError::NotFound)
 }
 
