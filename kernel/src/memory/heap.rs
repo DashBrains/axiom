@@ -258,16 +258,47 @@ pub(super) fn usage() -> (usize, usize) {
 
 /// Reserves a value's heap allocation before constructing the value on the stack.
 pub(crate) fn allocate_uninit<T>() -> Result<Box<MaybeUninit<T>>, AxiomError> {
-    let layout = Layout::new::<MaybeUninit<T>>();
-    if layout.size() == 0 {
-        return Ok(Box::new_uninit());
+    Growth::Allowed.allocate_uninit()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Growth {
+    Allowed,
+    MappedOnly,
+}
+
+impl Growth {
+    pub(crate) fn allocate_uninit<T>(self) -> Result<Box<MaybeUninit<T>>, AxiomError> {
+        let layout = Layout::new::<MaybeUninit<T>>();
+        if layout.size() == 0 {
+            return Ok(Box::new_uninit());
+        }
+
+        let ptr = self.allocate_layout(layout)?;
+
+        // SAFETY: the global allocator returned this uniquely owned allocation
+        // with the layout required by the box. MaybeUninit permits its contents.
+        Ok(unsafe { Box::from_raw(ptr.cast().as_ptr()) })
     }
 
-    let ptr = allocate_layout(layout)?;
+    pub(crate) fn allocate_layout(self, layout: Layout) -> Result<NonNull<u8>, AxiomError> {
+        assert_ne!(layout.size(), 0, "the allocation layout must be nonempty");
+        let allocate = || {
+            // SAFETY: the layout has nonzero size.
+            NonNull::new(unsafe { alloc(layout) }).ok_or(AxiomError::OutOfMemory)
+        };
+        match self {
+            Self::Allowed => provision(layout.size(), allocate),
+            Self::MappedOnly => allocate(),
+        }
+    }
 
-    // SAFETY: the global allocator returned this uniquely owned allocation
-    // with the layout required by the box. MaybeUninit permits its contents.
-    Ok(unsafe { Box::from_raw(ptr.cast().as_ptr()) })
+    pub(crate) fn allocate_buffer(self, capacity: usize) -> Result<Vec<u8>, AxiomError> {
+        match self {
+            Self::Allowed => allocate_bytes(capacity),
+            Self::MappedOnly => try_allocate_bytes(capacity),
+        }
+    }
 }
 
 /// Reserves an empty byte buffer with exactly the capacity its owner priced.
@@ -288,15 +319,6 @@ pub(crate) fn try_allocate_bytes(capacity: usize) -> Result<Vec<u8>, AxiomError>
     // SAFETY: the pointer is unique, its layout is Vec<u8>'s layout for this
     // capacity, and an empty vector does not require initialized bytes.
     Ok(unsafe { Vec::from_raw_parts(ptr.as_ptr(), 0, capacity) })
-}
-
-#[inline]
-pub(crate) fn allocate_layout(layout: Layout) -> Result<NonNull<u8>, AxiomError> {
-    assert_ne!(layout.size(), 0, "the allocation layout must be nonempty");
-    provision(layout.size(), || {
-        // SAFETY: the layout has nonzero size.
-        NonNull::new(unsafe { alloc(layout) }).ok_or(AxiomError::OutOfMemory)
-    })
 }
 
 /// The bytes charged by the heap for a nonempty byte allocation.

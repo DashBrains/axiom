@@ -27,8 +27,8 @@ use crate::process;
 pub(super) mod local;
 #[cfg(feature = "test-smp-ipc")]
 pub(crate) use local::{
-    Fallback as LocalFallback, call_commits as local_call_commits, commits as local_commits,
-    fallbacks as local_fallbacks,
+    Fallback as LocalFallback, call_commits as local_call_commits,
+    call_starts as local_call_starts, commits as local_commits, fallbacks as local_fallbacks,
 };
 
 const SEND: Access = Access::new(abi::ObjectKind::Channel, Rights::WRITE);

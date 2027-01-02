@@ -31,7 +31,9 @@ mod memory;
 mod message_call;
 mod messages;
 #[cfg(feature = "test-smp-ipc")]
-pub(crate) use messages::{LocalFallback, local_call_commits, local_commits, local_fallbacks};
+pub(crate) use messages::{
+    LocalFallback, local_call_commits, local_call_starts, local_commits, local_fallbacks,
+};
 mod net;
 mod object_wait;
 mod process;

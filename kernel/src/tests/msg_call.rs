@@ -46,6 +46,7 @@ pub(super) fn run() {
     cache_bindings();
     prepared_references(&mut c);
     idle_reference_on_end(&mut c);
+    warm_call_start(&mut c);
     quota_three_payer_call_atomic(&mut c);
     validations(&mut c);
     request_precedence(&mut c);
@@ -206,6 +207,43 @@ fn idle_reference_on_end(c: &mut Checks) {
             (references(end), send(&mut b, right, b"x", &[])),
             (Err(ArenaError::Stale), Err(AxiomError::PeerClosed)),
         );
+}
+
+fn warm_call_start(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    let end = endpoint_id(&a, left);
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let wire = request(&mut b, right);
+    send(&mut b, right, &wire, &[]).expect("prime the prepared reference");
+    assert_eq!(complete(&mut a), Ok(0));
+    let before = (ipc_usage(), free_slots(&a), references(end));
+
+    let malformed = CallRequest {
+        flags: 1,
+        ..shape()
+    };
+    let malformed = args(&mut a, left, (malformed, FOREVER));
+    assert_eq!(a.call(syscall::CHANNEL_CALL, malformed), Err(INVALID));
+    let expired = args(&mut a, left, (shape(), 0));
+    c.check("a warmed refusal publishes nothing and returns every draft charge")
+        .equals(
+            (
+                a.call(syscall::CHANNEL_CALL, expired),
+                receive(&mut b, right, 32, 0).map(|_| ()),
+                entry_count(&a, left),
+                (ipc_usage(), free_slots(&a), references(end)),
+            ),
+            (Err(TIMED_OUT), Err(BUSY), 0, before),
+        );
+    assert_recount(PrivateBacking::default());
+
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    b.close(right)
+        .expect("lose the peer in the first local park");
+    c.check("peer loss wakes the caller linked by the warm commit")
+        .equals(complete(&mut a), Err(UNKNOWN));
 }
 
 fn cache_bindings() {

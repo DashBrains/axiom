@@ -207,9 +207,19 @@ slots can publish under Pair and wake the exact caller in that hold.
 Delivery takes Space before Pair and accepts an arrived byte-only
 reply. A local wait unlinks and registers under Pair and drops all
 guards before parking. Clearing its sticky wake preserves PageWait.
-Keep the call start global. A refusal or a page wait continues the
-committed call globally through delivery. Keep deadline, cancellation
-and marked-thread cleanup rules.
+A running caller can start a byte-only call locally with a cached binding
+and idle prepared reference. Process pins the handle and Space protects
+the descriptor, request and checked output mappings. Under Pair, both ends
+must be unwatched and the peer and ID table must admit the request. The
+kernel reserves the IPC batch and tries the mapped heap. It checks the
+deadline after allocation and copy. Refusals free all drafts before
+replaying the global start, which keeps its error order.
+
+The commit lends the reference, publishes the Process record and Pair ID,
+clears the sticky wake, and links the caller before pushing the request
+and waking the server under Pair. The caller drops the guards before it
+parks. It removes the link in the next round even if a reply arrived first.
+A refusal or page wait after commit continues the same call globally.
 
 A native `object_wait` can check readiness and link under Process and
 Pair. It returns bits in a register. It uses one link at its own end for
@@ -304,6 +314,7 @@ competing effects and keep helpers outside the owners they coordinate.
 | 6b | Move native waiters and watcher presence under Pair after the generational waiter lists land. Check add versus publication and wake versus park. |
 | 6d | Enable zero-transfer local send and receive. Check sibling close and independent pairs. |
 | 6e | Enable local call rounds. Check deadlines, revocation, carried-reply fallback and cleanup. |
+| 6g | Commit a warm byte-only call locally and link its first wait under Pair. Check rollback, peer loss, and the server wake. |
 | 7 | Move wait-set ownership, then enable pair-only reports and publication. Check W2–W4, hybrid retry, absent pages, and the plain and set mixed workloads. |
 
 Measure matched echo, mixed IPC and switch at one and four vCPUs.

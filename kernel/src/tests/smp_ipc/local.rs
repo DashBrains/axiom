@@ -12,7 +12,9 @@ use handle_table::Access;
 
 use super::multi::{complete, receive, send};
 use crate::scheduler::{self, ThreadEnd};
-use crate::syscall::{LocalFallback, local_call_commits, local_commits, local_fallbacks};
+use crate::syscall::{
+    LocalFallback, local_call_commits, local_call_starts, local_commits, local_fallbacks,
+};
 use crate::tests::checks::Checks;
 use crate::tests::msg::{ALL, INFO, connect, moving, pair, wait_args};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
@@ -222,13 +224,29 @@ fn parallel_replies(checks: &mut Checks) {
     let args = call_args(&mut caller, left);
     caller.post(syscall::CHANNEL_CALL, args);
     spin_until(|| super::is_parked(caller.slot()));
+    receive(&mut server, right);
+    assert_eq!(
+        server.call(syscall::CHANNEL_SEND, [raw(right), DATA, 2, 0, 0]),
+        Ok(0)
+    );
+    assert_eq!(complete(&mut caller), Ok(0));
 
     STOP.store(held.slot(), Ordering::Release);
     held.post(syscall::CHANNEL_SEND, [raw(far), DATA, 2, 0, 0]);
     spin_until(|| STOPPED.load(Ordering::Acquire));
     let before = local_call_commits();
+    let starts = local_call_starts();
     let (_, receives) = local_commits();
+    let server_slot = server.slot();
     objects::with_objects(|_, _| {
+        server.post(
+            syscall::OBJECT_WAIT,
+            wait_args(right, Conditions::READABLE, FOREVER),
+        );
+        spin_until(|| super::is_parked(server_slot));
+        caller.post(syscall::CHANNEL_CALL, args);
+        spin_until(|| server.is_done() && local_call_starts() != starts);
+        assert_eq!(local_call_starts(), starts + 1);
         server.post_six(
             syscall::CHANNEL_RECEIVE,
             [raw(right), DATA, 2, PATH_B, 0, INFO],
@@ -254,7 +272,7 @@ fn parallel_replies(checks: &mut Checks) {
     assert_eq!(local_fallbacks(LocalFallback::Reply), duplicates + 1);
     caller.read(DATA + 256, &mut bytes);
     assert_eq!(&bytes, b"hi");
-    checks.pass("a disjoint reply and delivery commit while another pair and OBJECTS are held");
+    checks.pass("a disjoint call start wakes its server and delivers while another pair and OBJECTS are held");
 
     let slot = caller.slot();
     let paid = ipc::payload_bytes();
