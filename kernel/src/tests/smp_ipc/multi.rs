@@ -203,14 +203,24 @@ fn calls(left: (&mut Proxy, Handle), right: (&mut Proxy, Handle)) {
         ..CallRequest::default()
     };
     caller.write(PATH_A, &request.encode());
+    let (replies, deliveries, parks) = crate::syscall::local_call_commits();
     for sequence in 0..64_u64 {
         let message = (sequence << 16).to_le_bytes();
         caller.write(DATA, &message);
+        if sequence < 2 {
+            SLOT.store(caller.slot(), Ordering::Relaxed);
+            let gate = if sequence == 0 { BEFORE_PARK } else { ARMED };
+            GATE.store(gate, Ordering::Release);
+        }
         caller.post(
             syscall::CHANNEL_CALL,
             [raw(caller_end), PATH_A, FOREVER, 0, 0],
         );
-        park(caller, 1);
+        match sequence {
+            0 => spin_until(|| GATE.load(Ordering::Acquire) == IN_PARK),
+            1 => spin_until(|| GATE.load(Ordering::Acquire) == SAVED),
+            _ => park(caller, 1),
+        }
         receive(server, server_end);
         let mut wire = [0; 8];
         server.read(DATA, &mut wire);
@@ -218,11 +228,19 @@ fn calls(left: (&mut Proxy, Handle), right: (&mut Proxy, Handle)) {
         let [_, _, expected @ ..] = message;
         assert_eq!(body, expected);
         assert_eq!(send(server, server_end, &wire), Ok(0));
+        if sequence < 2 {
+            assert!(!caller.is_done());
+            GATE.store(CONTINUE, Ordering::Release);
+            spin_until(|| GATE.load(Ordering::Acquire) == 0);
+        }
         assert_eq!(complete(caller), Ok(0));
         let mut reply = [0; 8];
         caller.read(RESPONSE, &mut reply);
         assert_eq!(reply, message);
     }
+    let (sent, received, waited) = crate::syscall::local_call_commits();
+    assert_eq!((sent - replies, received - deliveries), (64, 64));
+    assert!(waited - parks >= 64);
 }
 
 fn saved_window(

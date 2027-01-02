@@ -10,11 +10,12 @@ use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::messages::{
-    Request, Route, SendEffects, Transfers, check_cycles, copied_ids, move_or_copy, read_requests,
-    resolve_transfers, retain_copies, wake_moves,
+    Request, Route, SendEffects, Transfers, check_cycles, copied_ids,
+    local::{self, Fallback},
+    move_or_copy, read_requests, resolve_transfers, retain_copies, wake_moves,
 };
 use super::user_memory::{
-    CheckedBuffer, CopySpace, Read, Round, Stop, UserBuffer, Write, complete_before,
+    CheckedBuffer, CopySpace, Read, Round, Stop, UserBuffer, UserMemory, Write, complete_before,
 };
 use super::{user_handle, with_own_handles};
 use crate::ipc::{
@@ -27,7 +28,7 @@ use crate::objects::{
     self, CallCleanup, ObjectArena, arena_error, drop_reference, wait_set::signal,
 };
 use crate::process::with_handle_state;
-use crate::scheduler::Block;
+use crate::scheduler::{self, Block, RunningClaim, ThreadPlace};
 
 const ACCESS: Access = Access::new(ObjectKind::Channel, Rights::READ.union(Rights::WRITE));
 
@@ -95,8 +96,18 @@ fn finish_call(
     thread: ObjectId,
     (deadline, output): (u64, &Outputs),
 ) -> Result<u64, CallError> {
-    let delivered = complete_before(caller, deadline, |round| reply_round(round, thread, output));
-    finish(caller, thread);
+    let continuation = continue_local(caller, thread, output);
+    let delivered = match continuation {
+        Ok(()) => Ok(()),
+        Err(reason) => {
+            #[cfg(feature = "test-smp-ipc")]
+            local::counts::record(&local::counts::DELIVERIES, Err(reason));
+            #[cfg(not(feature = "test-smp-ipc"))]
+            let _ = reason;
+            complete_before(caller, deadline, |round| reply_round(round, thread, output))
+        }
+    };
+    finish(caller, thread, continuation);
 
     match delivered {
         Ok(()) => Ok(0),
@@ -302,12 +313,8 @@ fn request_round(
         round.handles.reserve(slots).is_ok(),
         "validated reply slots did not fit"
     );
-    *prefix = calls::publish(
-        round.arena,
-        (thread, &mut pair),
-        (&mut cleanup.call, entries),
-    )
-    .to_le_bytes();
+    let id = calls::publish(&mut pair, (&mut cleanup.call, entries));
+    *prefix = id.to_le_bytes();
 
     move_or_copy(
         (round.arena, round.handles, (caller, round.local)),
@@ -327,7 +334,7 @@ fn request_round(
     wake_moves(round, caller, (input.requests, &transfers, effects));
     signal(round.arena, route.peer, Conditions::READABLE);
     #[cfg(any(feature = "test-ipc", feature = "test-netd", feature = "test-services"))]
-    crate::tests::after_call_commit(round.arena, caller, thread);
+    crate::tests::after_call_commit(round.arena, caller, (route.peer, id));
     Ok(thread)
 }
 
@@ -368,7 +375,8 @@ fn stage_request(
     let Some(original) = payload.as_slice().first_chunk::<2>().copied() else {
         panic!("validated call request lacks its ID");
     };
-    let record = allocate_reply(owner, input, (route, original, reply_charge))?;
+    let place = crate::process::thread_ref(arena, thread)?.place;
+    let record = allocate_reply(owner, input, (route, original, (place, reply_charge)))?;
     Ok(RequestDraft {
         entries,
         payload,
@@ -380,13 +388,15 @@ fn stage_request(
 fn allocate_reply(
     endpoint: &PairOwner,
     input: &Input<'_>,
-    (route, original, charge): (Route, [u8; 2], IpcCharge),
+    (route, original, (place, charge)): (Route, [u8; 2], (ThreadPlace, IpcCharge)),
 ) -> Result<Active, AxiomError> {
     let payload = Payload::allocate_buffer(input.reply.bytes.len(), &charge)?;
     Active::allocate(
         endpoint,
+        charge,
         (
             input.handle,
+            place,
             Call {
                 revoked: false,
                 end: route.sender,
@@ -399,15 +409,113 @@ fn allocate_reply(
                 phase: Phase::Waiting,
             },
         ),
-        charge,
     )
+}
+
+/// On a refusal the same committed call continues globally until it ends.
+#[inline(never)]
+fn continue_local(caller: ObjectId, thread: ObjectId, output: &Outputs) -> Result<(), Fallback> {
+    if output.capacity != 0 {
+        return Err(Fallback::Handles);
+    }
+    let mut linked = false;
+    while let Some(block) = continue_round((caller, thread), output, &mut linked)? {
+        #[cfg(feature = "test-smp-ipc")]
+        local::counts::record(&local::counts::PARKS, Ok(()));
+        #[cfg(feature = "user-page-hooks")]
+        crate::tests::hooks::after_round();
+        scheduler::park(block);
+    }
+    #[cfg(feature = "test-smp-ipc")]
+    local::counts::record(&local::counts::DELIVERIES, Ok(()));
+    #[cfg(feature = "user-page-hooks")]
+    crate::tests::hooks::after_round();
+    Ok(())
+}
+
+#[inline(never)]
+fn continue_round(
+    (caller, thread): (ObjectId, ObjectId),
+    output: &Outputs,
+    linked: &mut bool,
+) -> Result<Option<Block>, Fallback> {
+    let claim = RunningClaim::current();
+    let running = claim.matching(caller).ok_or(Fallback::Claim)?;
+    debug_assert_eq!(running.identity.thread, thread);
+    #[cfg(feature = "job-recount")]
+    let _active = ipc::recount::Activity::enter();
+    #[cfg(feature = "test-user-copy")]
+    let _hidden = crate::tests::user_copy::HiddenUserHalf::new(running.identity.root.root());
+
+    let state = running.process.lock();
+    let memory = UserMemory::local(running.identity.space, running.space);
+    let space = memory.lock_local();
+    let active = state
+        .local
+        .active_call(thread)
+        .unwrap_or_else(|| panic!("committed call lost its owner"));
+    let mut call = active.lock();
+    #[cfg(feature = "test-smp-ipc")]
+    let ticket = call.ticket();
+    let place = scheduler::current_place();
+    if core::mem::take(linked) {
+        call.peer_waiters().remove(place, 0);
+    }
+
+    local::admit(&state, || call.watched())?;
+    space.check_live()?;
+    match &call.phase {
+        Phase::Waiting if !call.revoked && call.peer_open() && !call.expired() => {
+            scheduler::clear_wake_only();
+            call.peer_waiters().push_back((place, 0, thread));
+            *linked = true;
+            #[cfg(feature = "test-smp-ipc")]
+            call.check_commit(ticket);
+            Ok(Some(Block::Message {
+                deadline: call.deadline,
+            }))
+        }
+        Phase::Arrived(reply) if reply.count == 0 => {
+            let bytes = space.check(&output.bytes)?;
+            let info = space.check(&output.info)?;
+            let present = memory.pages_present().ok_or(Fallback::Pages)?;
+            let copy = space.copy_space(&present);
+            let (payload, header) = reply_bytes(&call, reply);
+            bytes.write_part_in(&copy, (0, payload));
+            info.write_part_in(&copy, (0, &header));
+            let _ = call.deliver();
+            #[cfg(feature = "test-smp-ipc")]
+            call.check_commit(ticket);
+            Ok(None)
+        }
+        Phase::Arrived(_) => Err(Fallback::Handles),
+        Phase::Waiting | Phase::Failed => Err(Fallback::Refused),
+        Phase::Delivered => panic!("delivered call waited for a reply"),
+    }
+}
+
+fn reply_bytes<'a>(call: &'a Call, reply: &calls::Reply) -> (&'a [u8], [u8; MessageInfo::SIZE]) {
+    let Some(payload) = call.payload.as_slice().get(..reply.len) else {
+        panic!("reply exceeds its reserved buffer");
+    };
+    let header = MessageInfo {
+        byte_count: u32::try_from(reply.len).unwrap_or_else(|_| panic!("reply length fits")),
+        handle_count: u32::try_from(reply.count).unwrap_or_else(|_| panic!("reply count fits")),
+        sender_label: reply.label,
+        reserved: [0; 2],
+    };
+    (payload, header.encode())
 }
 
 /// Waits for the reply and delivers it, in one hold if its pages are there. From
 /// here on only the record of the call and its deadline count.
 #[inline(never)]
 fn reply_round(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<(), Stop> {
-    let mut call = calls::get(round.arena, thread);
+    let mut call = round
+        .local
+        .active_call(thread)
+        .unwrap_or_else(|| panic!("committed call lost its owner"))
+        .lock();
     match call.phase {
         Phase::Arrived(_) => {
             drop(call);
@@ -437,34 +545,28 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
     let info = space.check(&output.info)?;
     // The reply arrived in time, so the deadline ends only a wait for a page.
     let copy = space.copy_space(&round.memory.ready_past_deadline()?);
-    let mut call = calls::get(round.arena, thread);
+    let cleanup = round
+        .local
+        .reply_cleanup(thread)
+        .as_mut()
+        .unwrap_or_else(|| panic!("delivery lost its reservation"));
+    let mut call = cleanup.call.lock();
     #[cfg(feature = "test-smp-ipc")]
     let ticket = call.ticket();
     let Phase::Arrived(reply) = &call.phase else {
         panic!("delivery has no reply");
     };
-    let Some(payload) = call.payload.as_slice().get(..reply.len) else {
-        panic!("reply exceeds its reserved buffer");
-    };
-    let header = MessageInfo {
-        byte_count: u32::try_from(reply.len).map_err(|_| AxiomError::InvalidArgument)?,
-        handle_count: u32::try_from(reply.count).map_err(|_| AxiomError::InvalidArgument)?,
-        sender_label: reply.label,
-        reserved: [0; 2],
-    }
-    .encode();
+    let (payload, header) = reply_bytes(&call, reply);
     let mut encoded = [0; MESSAGE_HANDLES * ReceivedHandle::SIZE];
     let Some(encoded) = encoded.get_mut(..reply.count * ReceivedHandle::SIZE) else {
         panic!("reply exceeds its reserved handles");
     };
 
     let (words, _) = encoded.as_chunks_mut::<{ ReceivedHandle::SIZE }>();
-    let slots = round
-        .local
-        .reply_cleanup(thread)
-        .as_mut()
-        .unwrap_or_else(|| panic!("delivery lost its reservation"));
-    for ((word, transfer), reserved) in words.iter_mut().zip(reply.handles()).zip(&mut slots.slots)
+    for ((word, transfer), reserved) in words
+        .iter_mut()
+        .zip(reply.handles())
+        .zip(&mut cleanup.slots)
     {
         let Some(token) = reserved.take() else {
             panic!("reply lost its reserved slot")
@@ -496,26 +598,41 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
 /// Takes the call back. A thread that is marked does this too, because nobody does it for
 /// a stopped one.
 #[inline(never)]
-fn finish(caller: ObjectId, thread: ObjectId) {
+fn finish(caller: ObjectId, thread: ObjectId, continuation: Result<(), Fallback>) {
     let mut references = [None; 1 + MESSAGE_HANDLES];
-    let taken = objects::with_objects(|arena, _| {
-        with_handle_state(arena, caller, |arena, state| {
-            Ok::<_, AxiomError>(calls::take(arena, state, (thread, &mut references)))
-        })
-    });
-    let Ok(Some(owner)) = taken else {
-        panic!("finishing thread lost its call")
-    };
+    let owner = match continuation {
+        Ok(()) => take_local_owner(caller, (thread, &mut references)),
+        Err(_) => objects::with_objects(|arena, _| {
+            with_handle_state(arena, caller, |_, state| {
+                Ok::<_, AxiomError>(calls::take(state, (thread, &mut references)))
+            })
+            .ok()
+            .flatten()
+        }),
+    }
+    .unwrap_or_else(|| panic!("finishing thread lost its call"));
     #[cfg(feature = "test-smp-holds")]
     crate::tests::smp_holds::at(crate::tests::smp_holds::Point::Release);
-    // A release can take long. The reply buffer and its charge do not wait for it.
-    {
-        #[cfg(feature = "job-recount")]
-        let _active = ipc::recount::Activity::enter();
-        drop(owner);
-    }
+    // The reply backing and its charge leave before the logical references.
+    drop(owner);
 
     for reference in references.into_iter().flatten() {
         objects::release_handle(reference);
     }
+}
+
+fn take_local_owner(
+    caller: ObjectId,
+    call: (
+        ObjectId,
+        &mut [Option<objects::HandleRef>; 1 + MESSAGE_HANDLES],
+    ),
+) -> Option<calls::DetachedCall> {
+    let claim = RunningClaim::current();
+    let running = claim
+        .matching(caller)
+        .unwrap_or_else(|| panic!("local cleanup lost its claim"));
+    #[cfg(feature = "job-recount")]
+    let _activity = ipc::recount::Activity::enter();
+    calls::take(&mut running.process.lock(), call)
 }

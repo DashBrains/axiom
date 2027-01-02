@@ -1073,7 +1073,6 @@ fn allocate_thread(
             limits,
             waiters: WaitList::EMPTY,
             watchers: Watchers::EMPTY,
-            reply: None,
             word: None,
         }],
     ))
@@ -1402,10 +1401,7 @@ pub(crate) fn forget_thread(
     let removed =
         process_ref(arena, id).is_ok_and(|owner| owner.lock_handles().local.forget(thread));
     if let Ok(stopped) = thread_mut(arena, thread) {
-        assert!(
-            stopped.reply.is_none() && stopped.word.is_none(),
-            "a thread stopped inside a call"
-        );
+        assert!(stopped.word.is_none(), "a thread stopped inside a call");
         let was_created = stopped.state == ThreadLife::Created;
         stopped.state = ThreadLife::Stopped(end);
         let stack_slot = stopped.stack_slot;

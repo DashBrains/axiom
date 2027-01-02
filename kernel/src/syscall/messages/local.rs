@@ -5,11 +5,11 @@ use abi::{AxiomError, Handle};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::{RECEIVE, ReceiveBuffers, SEND, payload_buffer};
+use super::{RECEIVE, ReceiveBuffers, SEND, accepts_reply, copy_reply, payload_buffer};
 use crate::ipc::{BoundEnd, Interest, LockedEnd, NativeMessage, Payload, calls};
 use crate::objects::HandleState;
 use crate::scheduler::RunningClaim;
-use crate::syscall::user_memory::UserMemory;
+use crate::syscall::user_memory::{CheckedBuffer, CopySpace, Read, UserMemory};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Fallback {
@@ -31,17 +31,20 @@ impl From<AxiomError> for Fallback {
 }
 
 #[cfg(feature = "test-smp-ipc")]
-mod counts {
+pub(in crate::syscall) mod counts {
     use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use super::Fallback;
 
     pub(super) static SENDS: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static REPLIES: AtomicUsize = AtomicUsize::new(0);
+    pub(in crate::syscall) static DELIVERIES: AtomicUsize = AtomicUsize::new(0);
+    pub(in crate::syscall) static PARKS: AtomicUsize = AtomicUsize::new(0);
     pub(super) static RECEIVES: AtomicUsize = AtomicUsize::new(0);
     static REASONS: [AtomicUsize; Fallback::Marked as usize + 1] =
         [const { AtomicUsize::new(0) }; Fallback::Marked as usize + 1];
 
-    pub(super) fn record(operation: &AtomicUsize, result: Result<(), Fallback>) {
+    pub(in crate::syscall) fn record(operation: &AtomicUsize, result: Result<(), Fallback>) {
         match result {
             Ok(()) => operation.fetch_add(1, Relaxed),
             Err(reason) => reason_counter(reason).fetch_add(1, Relaxed),
@@ -58,13 +61,21 @@ mod counts {
         (SENDS.load(Relaxed), RECEIVES.load(Relaxed))
     }
 
+    pub(crate) fn call_commits() -> (usize, usize, usize) {
+        (
+            REPLIES.load(Relaxed),
+            DELIVERIES.load(Relaxed),
+            PARKS.load(Relaxed),
+        )
+    }
+
     pub(crate) fn fallbacks(reason: Fallback) -> usize {
         reason_counter(reason).load(Relaxed)
     }
 }
 
 #[cfg(feature = "test-smp-ipc")]
-pub(crate) use counts::{commits, fallbacks};
+pub(crate) use counts::{call_commits, commits, fallbacks};
 
 pub(super) fn send((caller, handle): (ObjectId, Handle), bytes: (u64, u64), count: u64) -> bool {
     let result = if count == 0 {
@@ -140,22 +151,27 @@ fn run<T>(
     Ok(())
 }
 
+// The claim pins Process and Space through stop. Take the effect owners
+// before admission. A live binding or committed call retains Pair. Space
+// excludes mapping changes, and Pair excludes peer loss and watcher edits.
+// A later mark stops the next round.
+pub(in crate::syscall) fn admit(
+    state: &HandleState,
+    watched: impl FnOnce() -> bool,
+) -> Result<(), Fallback> {
+    #[cfg(feature = "test-smp-ipc")]
+    crate::tests::smp_ipc::before_local_admission();
+    state.admit().map_err(|_| Fallback::Marked)?;
+    if watched() {
+        return Err(Fallback::Watched);
+    }
+    Ok(())
+}
+
 impl LocalRound<'_> {
-    // The claim pins the process and its space through stop. Close, move and
-    // end take Process before changing the binding or closing admission.
-    // The live binding retains Pair, so Pair::release cannot free this loan.
-    // Unmap, protect and space end take Space before changing copy access.
-    // Peer loss and watcher insertion take Pair before changing admission.
-    // A direct mark before the Acquire check denies this effect. A later mark
-    // stops the next round. All these checks run with the effect owners held.
     fn lock_pair(&self) -> Result<LockedEnd<'_>, Fallback> {
         let pair = self.end.lock();
-        #[cfg(feature = "test-smp-ipc")]
-        crate::tests::smp_ipc::before_local_admission();
-        self.state.admit().map_err(|_| Fallback::Marked)?;
-        if pair.here().watched || pair.peer().watched {
-            return Err(Fallback::Watched);
-        }
+        admit(self.state, || pair.here().watched || pair.peer().watched)?;
         Ok(pair)
     }
 }
@@ -176,8 +192,9 @@ fn send_round(round: &LocalRound<'_>, bytes: (u64, u64)) -> Result<(), Fallback>
     let mut prefix = [0; 2];
     if may_reply {
         payload.read_part_in(&copy, (0, &mut prefix));
-        if u16::from_le_bytes(prefix) >= calls::FIRST_ID {
-            return Err(Fallback::Reply);
+        let id = u16::from_le_bytes(prefix);
+        if id >= calls::FIRST_ID {
+            return reply(&mut pair, (id, round.label), (&payload, &copy));
         }
     }
     if may_reply && pair.peer().queue.len() == QUEUE_MESSAGES {
@@ -207,6 +224,45 @@ fn send_round(round: &LocalRound<'_>, bytes: (u64, u64)) -> Result<(), Fallback>
         count: 0,
         sender_label: round.label,
     });
+    Ok(())
+}
+
+fn reply(
+    pair: &mut LockedEnd<'_>,
+    (id, label): (u16, u64),
+    (payload, copy): (&CheckedBuffer<'_, Read>, &CopySpace<'_>),
+) -> Result<(), Fallback> {
+    let call = calls::reply_in(pair, id).ok_or(Fallback::Reply)?;
+    if call.capacity != 0 {
+        return Err(Fallback::Handles);
+    }
+    if !pair.here().is_open()
+        || !accepts_reply(call, (payload.len(), 0), calls::peek_arrival_ticks())
+    {
+        return Err(Fallback::Refused);
+    }
+
+    #[cfg(feature = "test-msg-call")]
+    let _ = calls::arrival_ticks();
+    let call = calls::reply_mut_in(pair, id);
+    copy_reply(call, (payload, copy));
+    #[cfg(feature = "test-smp-ipc")]
+    crate::tests::smp_ipc::pair_commit();
+    let phase = if call.expired() {
+        calls::Phase::Failed
+    } else {
+        calls::Phase::Arrived(calls::Reply {
+            len: payload.len(),
+            count: 0,
+            label,
+            transfers: Default::default(),
+        })
+    };
+    let place =
+        calls::receive(pair, id, phase).unwrap_or_else(|| panic!("admitted reply lost its place"));
+    crate::scheduler::wake_place(place);
+    #[cfg(feature = "test-smp-ipc")]
+    counts::record(&counts::REPLIES, Ok(()));
     Ok(())
 }
 

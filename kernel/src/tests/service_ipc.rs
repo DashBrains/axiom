@@ -158,7 +158,7 @@ pub(crate) mod stop {
     use object_arena::ObjectId;
 
     use super::{AxiomError, Handle, Proxy, Vec};
-    use crate::ipc::{self, calls};
+    use crate::ipc;
     use crate::objects::{ObjectArena, ProcessState};
     use crate::process::{
         self, UserReturn,
@@ -199,15 +199,15 @@ pub(crate) mod stop {
     }
 
     /// Marks the service before it can take the request, in the commit's object hold.
-    pub(crate) fn after_call_commit(arena: &mut ObjectArena, caller: ObjectId, thread: ObjectId) {
+    pub(crate) fn after_call_commit(
+        arena: &mut ObjectArena,
+        caller: ObjectId,
+        (peer_id, id): (ObjectId, u16),
+    ) {
         let Some(pending) = PENDING.lock().take_if(|pending| pending.caller == caller) else {
             return;
         };
 
-        let (peer_id, id) = {
-            let call = calls::get(arena, thread);
-            (call.peer, call.id)
-        };
         let peer = ipc::endpoint(arena, peer_id).expect("live service endpoint");
         let queued = peer.with_queue(|queue| {
             queue

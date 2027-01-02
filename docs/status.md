@@ -1,5 +1,35 @@
 # Axiom status
 
+## M44 object locks, step 6e. Local replies, delivery and parks
+
+Complete. A native reply with no transfers can publish to a waiting
+zero-slot call under Pair and wake the exact caller generation there.
+A committed call can register and withdraw its peer waiter under Pair,
+then copy a byte-only reply under Space and Pair. Refusals resume the
+same call globally. Call cleanup frees the charged owner before releasing
+the retained endpoint. Test recount now includes the interval between
+call or queue detachment and refund.
+
+The message syscalls share the local admission checks. The call ID table
+lends the Process-owned record under Pair, and the scheduler preserves
+the page-wait state during a local park. ADR 0071 and the invariants
+record the lifetime and lock order.
+
+With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `tools/test-serial.sh`
+passed 26 cases in 47 boots per profile, with default debug info and
+with `--release`. `tools/ci.sh checks` passed. All five deliberate
+faults in call routing, deadlines, wakes and lifetime failed their
+expected checks. The SMP test completed receive, reply and delivery
+while a disjoint Pair and `OBJECTS` were held.
+
+One-vCPU release TCG measured 16,105 instructions for the 32-byte echo,
+down from 18,932, and six `OBJECTS` holds, down from ten. Call start
+uses three of the six holds. The longest measured Pair hold for an
+8 KiB reply was 2,369 guest instructions.
+The instruction goal passed. The six holds exceed the five-hold goal.
+Default-debug stack headroom was 1,752 bytes for `msg-call` and
+1,128 bytes for `delegate-spawn`.
+
 ## M44 object locks, step 6e. Active call record ownership
 
 Complete for the ownership change. The process owns each active call's

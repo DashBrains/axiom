@@ -155,7 +155,7 @@ fn ends_in(c: &mut Checks, (name, phase): (&str, Phase)) {
         );
     let abandoned = usize::from(phase == Phase::Waiting);
     c.check("and leaves no caller at its endpoint")
-        .equals(entries(ends[0]), (abandoned, None));
+        .equals(entries(ends[0]), (abandoned, false));
 
     drop(p);
     drop(responder);
@@ -199,14 +199,14 @@ fn free_slots(id: ObjectId) -> usize {
     })
 }
 
-/// How many calls the endpoint knows, and the thread behind the first ID.
-fn entries(end: ObjectId) -> (usize, Option<ObjectId>) {
+/// How many IDs remain and whether the first still points to a caller.
+fn entries(end: ObjectId) -> (usize, bool) {
     with_objects(|arena, _| {
         ipc::endpoint(arena, end)
             .expect("an endpoint")
             .with_calls(|calls| {
-                calls.map_or((0, None), |calls| {
-                    (calls.count(), calls.thread(calls::FIRST_ID))
+                calls.map_or((0, false), |calls| {
+                    (calls.count(), calls.has_route(calls::FIRST_ID))
                 })
             })
     })

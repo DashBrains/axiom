@@ -60,11 +60,18 @@ impl ProcessLocal {
         }
     }
 
+    fn reply_slot(&self, thread: ObjectId) -> Option<usize> {
+        self.threads.iter().position(|entry| *entry == Some(thread))
+    }
+
     pub(crate) fn reply_cleanup(&mut self, thread: ObjectId) -> &mut Option<CallCleanup> {
-        let place = self.threads.iter().position(|entry| *entry == Some(thread));
-        place
+        self.reply_slot(thread)
             .and_then(|place| self.replies.get_mut(place))
             .unwrap_or_else(|| panic!("a call lost its process membership"))
+    }
+
+    pub(crate) fn active_call(&self, thread: ObjectId) -> Option<&Active> {
+        Some(&self.replies.get(self.reply_slot(thread)?)?.as_ref()?.call)
     }
 
     pub(crate) fn active_calls(&self) -> impl Iterator<Item = &Active> {

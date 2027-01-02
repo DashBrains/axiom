@@ -225,7 +225,10 @@ impl NativeMessages {
 /// A queue that no longer belongs to the arena entry that created it.
 /// Both variants own their backing, payer token, and remaining references.
 #[must_use = "detached work must be drained and refunded"]
-pub(crate) struct DetachedQueue(Backing);
+pub(crate) struct DetachedQueue(
+    Backing,
+    #[cfg(feature = "job-recount")] super::recount::Detached,
+);
 
 enum Backing {
     Native(Box<Record<NativeMessages>>),
@@ -238,7 +241,11 @@ impl DetachedQueue {
     }
 
     fn new(backing: Backing, completion: Option<ObjectId>) -> Self {
-        let mut queue = Self(backing);
+        let mut queue = Self(
+            backing,
+            #[cfg(feature = "job-recount")]
+            super::recount::Detached::new(),
+        );
         *queue.work() = Some(Work {
             completion,
             next: None,
@@ -248,8 +255,6 @@ impl DetachedQueue {
 
     pub(crate) fn link(&mut self, next: Option<Self>) {
         if let Backing::Native(record) = &mut self.0 {
-            #[cfg(feature = "job-recount")]
-            let _active = super::recount::Activity::enter();
             // Return the message bytes before closing any carried handle.
             for message in record.queue.slots.iter_mut().flatten() {
                 drop(core::mem::replace(&mut message.payload, Payload::EMPTY));
@@ -293,6 +298,8 @@ impl DetachedQueue {
         };
         assert!(empty, "a freed queue still contains messages");
         let next = self.work().take().and_then(|work| work.next);
+        #[cfg(feature = "job-recount")]
+        let _activity = self.1;
         let charge = match self.0 {
             Backing::Native(mut record) => {
                 if let Some(home) = record.queue.home.take() {
@@ -311,11 +318,13 @@ impl DetachedQueue {
     }
 
     #[cfg(feature = "job-recount")]
-    pub(crate) fn chain_backing(&self) -> (usize, usize) {
+    pub(crate) fn chain_backing(&self) -> (usize, usize, usize) {
         let mut next = Some(self);
         let mut fixed = 0;
         let mut payload = 0;
+        let mut queues = 0;
         while let Some(queue) = next {
+            queues += 1;
             let (bytes, work) = match &queue.0 {
                 Backing::Native(record) => {
                     payload += record
@@ -332,7 +341,7 @@ impl DetachedQueue {
             fixed += bytes;
             next = work.as_ref().and_then(|work| work.next.as_ref());
         }
-        (fixed, payload)
+        (fixed, payload, queues)
     }
 
     #[cfg(feature = "test-smp-holds")]

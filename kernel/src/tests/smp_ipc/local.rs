@@ -2,7 +2,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use abi::channel::QUEUE_MESSAGES;
+use abi::channel::{CallRequest, FOREVER, QUEUE_MESSAGES};
 use abi::conditions::Conditions;
 use abi::memory::SPACE_RIGHTS;
 use abi::user::PAGE_SIZE;
@@ -12,9 +12,9 @@ use handle_table::Access;
 
 use super::multi::{complete, receive, send};
 use crate::scheduler::{self, ThreadEnd};
-use crate::syscall::{LocalFallback, local_commits, local_fallbacks};
+use crate::syscall::{LocalFallback, local_call_commits, local_commits, local_fallbacks};
 use crate::tests::checks::Checks;
-use crate::tests::msg::{ALL, INFO, connect, moving, pair};
+use crate::tests::msg::{ALL, INFO, connect, moving, pair, wait_args};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
 use crate::tests::smp_fixture::{cpu, spin_until};
 use crate::{ipc, objects, process};
@@ -119,6 +119,126 @@ fn parallel_pairs(checks: &mut Checks) {
         }
     }
     checks.pass("a disjoint pair sends and receives while another pair and OBJECTS are held");
+}
+
+fn local_room_wake(checks: &mut Checks) {
+    let ((mut reader, _), _reader_cpu) = Proxy::on_cpu(cpu(1), &[]);
+    let ((mut writer, _), _writer_cpu) = Proxy::on_cpu(cpu(2), &[]);
+    let (read, write) = connect(&mut reader, &mut writer);
+    warm((&mut writer, write), (&mut reader, read));
+    for _ in 0..QUEUE_MESSAGES {
+        assert_eq!(send(&mut writer, write, b"r"), Ok(0));
+    }
+    writer.post(
+        syscall::OBJECT_WAIT,
+        wait_args(write, Conditions::WRITABLE, FOREVER),
+    );
+    spin_until(|| super::is_parked(writer.slot()));
+    let (_, receives) = local_commits();
+    receive(&mut reader, read);
+    checks
+        .check("a local receive wakes a writer waiting for room")
+        .equals(
+            (local_commits().1 - receives, complete(&mut writer)),
+            (1, Ok(Conditions::WRITABLE.bits().into())),
+        );
+}
+
+fn call_args(caller: &mut Proxy, end: Handle) -> [u64; 5] {
+    caller.write(DATA, b"hi");
+    caller.write(
+        PATH_A,
+        &CallRequest {
+            request_bytes: DATA,
+            request_length: 2,
+            reply_bytes: DATA + 256,
+            reply_capacity: 2,
+            info: INFO,
+            ..CallRequest::default()
+        }
+        .encode(),
+    );
+    [raw(end), PATH_A, FOREVER, 0, 0]
+}
+
+fn parallel_replies(checks: &mut Checks) {
+    let ((mut held, _), _held_cpu) = Proxy::on_cpu(cpu(1), &[]);
+    let ((mut server, _), _server_cpu) = Proxy::on_cpu(cpu(2), &[]);
+    let ((mut caller, _), _caller_cpu) = Proxy::on_cpu(cpu(3), &[]);
+    let (near, far) = pair(&mut held, 8, 0);
+    let (left, right) = connect(&mut caller, &mut server);
+    assert_eq!(send(&mut held, far, b"w"), Ok(0));
+    receive(&mut held, near);
+    warm((&mut server, right), (&mut caller, left));
+
+    let mut sibling = held.sibling();
+    let args = call_args(&mut held, near);
+    sibling.post(syscall::CHANNEL_CALL, args);
+    spin_until(|| super::is_parked(sibling.slot));
+    receive(&mut held, far);
+    let args = call_args(&mut caller, left);
+    caller.post(syscall::CHANNEL_CALL, args);
+    spin_until(|| super::is_parked(caller.slot()));
+
+    STOP.store(held.slot(), Ordering::Release);
+    held.post(syscall::CHANNEL_SEND, [raw(far), DATA, 2, 0, 0]);
+    spin_until(|| STOPPED.load(Ordering::Acquire));
+    let before = local_call_commits();
+    let (_, receives) = local_commits();
+    objects::with_objects(|_, _| {
+        server.post_six(
+            syscall::CHANNEL_RECEIVE,
+            [raw(right), DATA, 2, PATH_B, 0, INFO],
+        );
+        spin_until(|| server.is_done());
+        assert_eq!(local_commits().1, receives + 1);
+        server.post(syscall::CHANNEL_SEND, [raw(right), DATA, 2, 0, 0]);
+        spin_until(|| local_call_commits().1 == before.1 + 1);
+        assert_eq!(local_call_commits().0, before.0 + 1);
+    });
+    assert_eq!(complete(&mut server), Ok(0));
+    assert_eq!(complete(&mut caller), Ok(0));
+    let mut bytes = [0; 2];
+    caller.read(DATA + 256, &mut bytes);
+    assert_eq!(&bytes, b"hi");
+    resume();
+    assert_eq!(complete(&mut held), Ok(0));
+    assert_eq!(sibling.finish(), Ok(0));
+
+    let duplicates = local_fallbacks(LocalFallback::Reply);
+    server.post(syscall::CHANNEL_SEND, [raw(right), DATA, 2, 0, 0]);
+    assert_eq!(complete(&mut server), Ok(0));
+    assert_eq!(local_fallbacks(LocalFallback::Reply), duplicates + 1);
+    caller.read(DATA + 256, &mut bytes);
+    assert_eq!(&bytes, b"hi");
+    checks.pass("a disjoint reply and delivery commit while another pair and OBJECTS are held");
+
+    let slot = caller.slot();
+    let paid = ipc::payload_bytes();
+    let args = call_args(&mut caller, left);
+    caller.post(syscall::CHANNEL_CALL, args);
+    spin_until(|| super::is_parked(slot));
+    receive(&mut server, right);
+    STOP.store(slot, Ordering::Release);
+    server.post(syscall::CHANNEL_SEND, [raw(right), DATA, 2, 0, 0]);
+    spin_until(|| STOPPED.load(Ordering::Acquire));
+    let delivered = local_call_commits().1;
+    let marked = local_fallbacks(LocalFallback::Marked);
+    scheduler::mark(slot, ThreadEnd::Exited(23));
+    resume();
+    spin_until(|| scheduler::is_reapable(slot));
+    assert_eq!(complete(&mut server), Ok(0));
+    assert_eq!(
+        local_call_commits().1,
+        delivered,
+        "a marked caller must not copy the reply"
+    );
+    assert_eq!(local_fallbacks(LocalFallback::Marked), marked + 1);
+    assert_eq!(
+        ipc::payload_bytes(),
+        paid,
+        "the marked caller's reply backing is refunded"
+    );
 }
 
 fn peer_changes(checks: &mut Checks) {
@@ -359,6 +479,8 @@ fn unmap_and_watch(checks: &mut Checks) {
 
 pub(super) fn run(checks: &mut Checks) {
     parallel_pairs(checks);
+    local_room_wake(checks);
+    parallel_replies(checks);
     same_process_races(checks);
     generation_and_mark(checks);
     unmap_and_watch(checks);

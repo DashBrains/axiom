@@ -75,9 +75,11 @@ pub(super) fn run() {
     c.check("ID reuse tests return resources")
         .equals((resources(), ipc::payload_bytes()), baseline.clone());
     reply_before_park(&mut c);
+    park_preserves_page_wait(&mut c);
     passed_deadline(&mut c);
     every_deadline(&mut c);
     deadlines(&mut c);
+    reply_crosses_deadline(&mut c);
     delivery_after_deadline(&mut c);
     c.check("deadline tests return resources")
         .equals((resources(), ipc::payload_bytes()), baseline.clone());
@@ -88,6 +90,7 @@ pub(super) fn run() {
     c.check("loss tests return resources")
         .equals((resources(), ipc::payload_bytes()), baseline.clone());
     delivery(&mut c);
+    reused_caller_place(&mut c);
     caller_end(&mut c);
     delivery_endpoint_counts(&mut c);
     process_and_space(&mut c);
@@ -457,7 +460,9 @@ fn edit_call(p: &Proxy, edit: impl FnOnce(&mut calls::Call)) {
     let process = process_id(p);
     objects::with_objects(|arena, _| {
         let thread = only_thread(arena, process);
-        edit(&mut calls::get(arena, thread));
+        let owner = process::process_ref(arena, process).expect("proxy");
+        let state = owner.lock_handles();
+        edit(&mut state.local.active_call(thread).expect("active call").lock());
     });
 }
 
@@ -1149,6 +1154,26 @@ fn reply_before_park(c: &mut Checks) {
     }
 }
 
+fn park_preserves_page_wait(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    let space = a.space().id;
+    super::hooks::arm(2, move || {
+        let place = scheduler::current_place();
+        scheduler::expect_page(space, FOREVER);
+        super::hooks::arm(1, move || {
+            scheduler::refuse_page_places(space, &[place]);
+            assert!(scheduler::is_page_refused(), "local park erased PageWait");
+            scheduler::clear_wake();
+        });
+    });
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let wire = request(&mut b, right);
+    assert_eq!(send(&mut b, right, &wire, &[]), Ok(0));
+    c.check("a call's local wake clear preserves the page wait")
+        .equals(complete(&mut a), Ok(0));
+}
+
 /// A deadline that has passed ends the call without an effect, and after every
 /// other refusal.
 fn passed_deadline(c: &mut Checks) {
@@ -1263,8 +1288,10 @@ fn deadlines(c: &mut Checks) {
                 objects::with_objects(|arena, _| {
                     let thread = only_thread(arena, process);
                     // The caller may have finished on another CPU.
-                    if let Some(mut call) = calls::get_if_active(arena, thread) {
-                        call.deadline = clock::ticks();
+                    let owner = process::process_ref(arena, process).expect("proxy");
+                    let state = owner.lock_handles();
+                    if let Some(call) = state.local.active_call(thread) {
+                        call.lock().deadline = clock::ticks();
                     }
                 });
             });
@@ -1280,6 +1307,22 @@ fn deadlines(c: &mut Checks) {
     wake(&a);
     c.check("a real deadline wakes a call without a reply")
         .equals(complete(&mut a), Err(UNKNOWN));
+}
+
+fn reply_crosses_deadline(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let wire = request(&mut b, right);
+    edit_call(&a, |call| {
+        call.deadline = clock::ticks();
+        calls::next_arrival_at(call.deadline - 1);
+    });
+    c.check("a reply that crosses its deadline during the copy fails")
+        .equals(
+            (send(&mut b, right, &wire, &[]), complete(&mut a)),
+            (Ok(0), Err(UNKNOWN)),
+        );
 }
 
 fn delivery_after_deadline(c: &mut Checks) {
@@ -1609,6 +1652,43 @@ fn delivery(c: &mut Checks) {
             .equals(complete(&mut a), Err(UNKNOWN));
         c.check("failed delivery returns the reply's payload charge and slot")
             .equals((ipc::payload_bytes(), free_slots(&a)), (0, slots));
+    }
+}
+
+fn reused_caller_place(c: &mut Checks) {
+    let mut old: Option<scheduler::ThreadPlace> = None;
+    let baseline = ipc::payload_bytes();
+    for pass in 0..2 {
+        let (mut a, left, mut b, right) = fixture();
+        let id = process_id(&a);
+        let place = objects::with_objects(|arena, _| {
+            process::thread_ref(arena, only_thread(arena, id))
+                .expect("caller")
+                .place
+        });
+        post(&mut a, left, FOREVER);
+        park(&a, Block::Message { deadline: FOREVER });
+        let wire = request(&mut b, right);
+        if let Some(old) = old {
+            assert_eq!(place.index(), old.index(), "the caller slot is reused");
+            assert_ne!(place.generation(), old.generation());
+            scheduler::wake_place(old);
+            assert!(
+                !scheduler::is_woken(place),
+                "a stale wake reached a reused caller"
+            );
+        }
+        if pass == 0 {
+            a.space().unmap(OUTPUT);
+        }
+        assert_eq!(send(&mut b, right, &wire, &[]), Ok(0));
+        let expected = if pass == 0 { Err(UNKNOWN) } else { Ok(0) };
+        c.check("reply to an unmapped output or a reused caller frees its charge")
+            .equals(
+                (complete(&mut a), ipc::payload_bytes()),
+                (expected, baseline),
+            );
+        old = Some(place);
     }
 }
 
