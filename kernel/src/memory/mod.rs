@@ -1090,7 +1090,11 @@ pub(crate) fn recount_frames(
 }
 
 /// Private page tables charged to `root`, including the root.
-#[cfg(any(feature = "test-mem-negative", feature = "test-jobs-root"))]
+#[cfg(any(
+    feature = "job-recount",
+    feature = "test-mem-negative",
+    feature = "test-jobs-root"
+))]
 pub(crate) fn user_table_count(root: u64) -> Option<u64> {
     MEMORY
         .lock()

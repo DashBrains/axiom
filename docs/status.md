@@ -1,5 +1,24 @@
 # Axiom status
 
+## M45 step 11a-2. Per-job ownership, process inheritance, and local IPC payers
+
+Complete. Wired `JobId` ownership across processes, threads, address spaces,
+handles, member chunks, memory objects, channels, wait sets, devices, pins,
+fault ports, files/directories, and native IPC per ADR 0048 and ADR 0072.
+Children inherit their maker's job; `processes` counts live processes up
+ancestors from `publish` to `process::end`, while process charges keep the job
+alive until `reaper::release_settled` frees `PROCESS_BYTES`. Replaced `&mut Root`
+in `commit_part` and `address_space.rs` with `&mut ObjectArena`; implemented
+`IpcPayer::of`, immutable `Shared::payer`, and `ProcessLocal::ipc_payer` (zero
+`Arc` clones at depth 1). Extended recount and `jobs-root` with per-job
+attribution, depth-3 lifecycle, and sibling calls. No new dependency is added.
+
+- Changed: `kernel/src/{objects,memory,ipc,devices,process,syscall,tests}/`,
+  `tools/test-serial.sh`, `docs/{invariants,status}.md`.
+- Verification: fmt, layout, diff check, `abi`/`job-accounting` host tests,
+  production and all-features Clippy passed; QEMU and scripts run via host.
+- Next: M45 step 11b not started.
+
 ## M45 step 11a-1. Kernel job store, ABI records, and per-job IPC counters
 
 Complete. Added `ObjectKind::Job = 20`, `JobLimits` (32 B), and `JobInfo` (72 B)

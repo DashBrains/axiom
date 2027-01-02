@@ -210,6 +210,7 @@ pub(super) fn run() {
     let after_slabs = scheduler_slab_growth_and_refusal(&mut checks, after_roots);
     member_chunk_charges(&mut checks, after_slabs);
     job_tree(&mut checks, after_slabs);
+    job_processes(&mut checks, after_slabs);
     checks.finish();
 }
 
@@ -871,7 +872,8 @@ fn process_control(checks: &mut Checks) {
 
     let heap = || memory::stats().expect("memory stats").heap_used;
     let before = heap();
-    let control = HandleState::allocate().expect("a process control");
+    let control = HandleState::allocate((crate::objects::jobs::JobId::Root, IpcPayer::ROOT))
+        .expect("a process control");
     let held = heap() - before;
     drop(control);
     checks
@@ -1663,4 +1665,157 @@ fn job_tree(checks: &mut Checks, baseline: Totals) {
     checks
         .check("releasing depth 8 cascades across 7 empty ancestors back to baseline")
         .equals((live_jobs(), recount(&[])), (0, baseline));
+}
+
+fn job_processes(checks: &mut Checks, baseline: Totals) {
+    use super::proxy::{DATA, PATH_A, Proxy, raw};
+    use crate::objects::jobs::JobId;
+    use crate::scheduler::{self, Block, ThreadState};
+    use abi::channel::{CallRequest, FOREVER};
+    use abi::job::{JobLimits, POLICY_ALL};
+    use abi::process::{Name, ProcessCreated, ProcessRequest};
+    use abi::{AxiomError, syscall, version, wait_set::SetEntry};
+
+    let mk =
+        |p| with_objects(|a, _| a.create_job(p, (JobLimits::UNLIMITED, POLICY_ALL))).expect("job");
+    let info = |j| with_objects(|a, _| a.job_info(j).expect("info"));
+    let live_jobs = || crate::objects::stats().live(ObjectKind::Job);
+    let recount = || assert_recount(PrivateBacking::default());
+    let d2_id = mk(JobId::Root);
+    let (d3_id, sb_id) = (mk(JobId::Child(d2_id)), mk(JobId::Child(d2_id)));
+    let [d2, d3, sb] = [d2_id, d3_id, sb_id].map(JobId::Child);
+    let sb_base = info(sb).memory;
+
+    let (mut p, _) = Proxy::in_job(d3, &[]);
+    let rw = u64::from((Rights::READ | Rights::WRITE).bits());
+    p.call(syscall::THREAD_CREATE, [0; 5]).expect("thread");
+    p.call(syscall::MEMORY_CREATE, [user::PAGE_SIZE, rw, 0, 0, 0])
+        .expect("mem");
+    let (c1, c2) = msg::pair(&mut p, 128, 1);
+    msg::send(&mut p, c1, &[7u8; 64], &[]).expect("msg");
+    let ws = p
+        .call(syscall::WAIT_SET_CREATE, [4, 0, 0, 0, 0])
+        .expect("ws");
+    let w = SetEntry {
+        handle: raw(c2),
+        conditions: Conditions::READABLE.bits(),
+        ..SetEntry::default()
+    };
+    p.write(PATH_A, &w.encode());
+    p.call(syscall::WAIT_SET_ADD, [ws, PATH_A, 0, 0, 0])
+        .expect("ws add");
+
+    let before_child = info(d3).memory;
+    let req = ProcessRequest {
+        job: 0,
+        fault_port: 0,
+        version: version::CURRENT,
+        flags: 0,
+        name: Name::EMPTY,
+    }
+    .encode();
+    let spawn_empty = |p: &mut Proxy| {
+        p.write(PATH_A, &req);
+        p.call(syscall::PROCESS_CREATE, [PATH_A, DATA, 0, 0, 0])
+            .expect("child");
+        let mut out = [0u8; ProcessCreated::SIZE];
+        p.read(DATA, &mut out);
+        ProcessCreated::decode(&out).expect("created")
+    };
+    let k1 = spawn_empty(&mut p);
+    assert_eq!([d3, d2, sb].map(|j| info(j).processes), [2, 2, 0]);
+    assert!(info(d3).memory > before_child);
+    let _ = recount();
+    let bad = [raw(k1.process), DATA, 0, PATH_A, 0];
+    assert!(p.call(syscall::PROCESS_INSTALL, bad) == Err(AxiomError::InvalidArgument));
+    assert_eq!(info(d3).processes, 2);
+    p.close(k1.process).expect("close");
+    p.close(k1.address_space).expect("close");
+    assert_eq!([d3, d2].map(|j| info(j).processes), [1, 1]);
+    let k2 = spawn_empty(&mut p);
+    let end_args = [raw(k2.process), 0, 0, 0, 0];
+    p.call(syscall::PROCESS_END, end_args).expect("end");
+    p.call(syscall::PROCESS_END, end_args).expect("end");
+    assert_eq!(info(d3).processes, 1);
+    p.close(k2.process).expect("close");
+    p.close(k2.address_space).expect("close");
+    assert_eq!(info(sb).memory, sb_base);
+    let _ = recount();
+
+    crate::objects::release(&[d3_id]);
+    let pid = process::object_id(p.process()).expect("pid");
+    with_objects(|a, _| process::end(a, pid, crate::objects::ProcessState::Killed));
+    while !with_objects(|a, _| process::is_settled(a, pid)) {
+        scheduler::kernel_wait(|| false);
+    }
+    let settled = (info(d3).processes, info(d3).memory > 0, live_jobs());
+    let _ = recount();
+    drop(p);
+    process::usermode::drain_spare_stacks();
+    checks
+        .check("depth-3 process charges all resources and children and keeps its job until reaped")
+        .equals(
+            (settled, live_jobs(), info(d2).processes),
+            ((0, true, 3), 2, 0),
+        );
+
+    let sa_id = mk(d2);
+    let sa = JobId::Child(sa_id);
+    let (mut a, _) = Proxy::in_job(sa, &[]);
+    let (mut b, _) = Proxy::in_job(sb, &[]);
+    let (a_end, b_end) = msg::connect(&mut a, &mut b);
+    let base = [info(sa).memory, info(sb).memory];
+    let check_msg = |tx: &mut Proxy, rx: &mut Proxy, (te, re): (Handle, Handle)| {
+        msg::send(tx, te, &[1u8; 64], &[]).expect("send");
+        assert_eq!([info(sa).memory, info(sb).memory], [base[0], base[1] + 64]);
+        recount();
+        assert_eq!(msg::receive(rx, re, 64, 0).expect("rx").0.len(), 64);
+    };
+    check_msg(&mut a, &mut b, (a_end, b_end));
+    check_msg(&mut b, &mut a, (b_end, a_end));
+
+    let call_req = CallRequest {
+        request_bytes: DATA,
+        request_length: 4,
+        reply_bytes: DATA + 256,
+        reply_capacity: 64,
+        info: msg::INFO,
+        ..CallRequest::default()
+    }
+    .encode();
+    let do_call = |c: &mut Proxy, s: &mut Proxy, (ce, se): (Handle, Handle), mid: &dyn Fn()| {
+        c.write(DATA, b"ping");
+        c.write(PATH_A, &call_req);
+        c.post(syscall::CHANNEL_CALL, [raw(ce), PATH_A, FOREVER, 0, 0]);
+        let latest = scheduler::clock::ticks() + 2_000;
+        while !matches!(
+            scheduler::state(c.slot()),
+            ThreadState::Blocked(Block::Message { .. })
+        ) {
+            assert!(!c.is_done(), "call returned before parking");
+            assert!(scheduler::clock::ticks() < latest, "call did not park");
+            scheduler::kernel_yield();
+        }
+        mid();
+        let (req, _, _) = msg::receive(s, se, 64, 0).expect("srv rx");
+        msg::send(s, se, &req, &[]).expect("srv reply");
+        assert_eq!(c.finish(), Ok(0));
+        let mut got = [0u8; 4];
+        c.read(DATA + 256, &mut got);
+        assert_eq!(&got, b"ping");
+    };
+    do_call(&mut a, &mut b, (a_end, b_end), &|| {
+        assert!(info(sa).memory > base[0] && info(sb).memory > base[1]);
+        recount();
+    });
+    do_call(&mut b, &mut a, (b_end, a_end), &|| {
+        assert!(info(sa).memory == base[0] && info(sb).memory > base[1]);
+        recount();
+    });
+    drop((a, b));
+    crate::objects::release(&[sa_id, sb_id, d2_id]);
+    process::usermode::drain_spare_stacks();
+    checks
+        .check("sibling jobs attribute cross-job messages and calls and return to baseline")
+        .equals((live_jobs(), recount()), (0, baseline));
 }

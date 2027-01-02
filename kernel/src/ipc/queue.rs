@@ -8,7 +8,7 @@ use object_arena::ObjectId;
 
 use super::{Message, MessageQueue, NativeMessage, Payload};
 use crate::memory::heap;
-use crate::objects::jobs::{Charge, Charged};
+use crate::objects::jobs::{Charge, Charged, JobId};
 use crate::objects::{self, HandleRef, ObjectArena};
 
 struct Work {
@@ -26,10 +26,10 @@ pub(super) struct Record<Q> {
 impl<Q> Record<Q> {
     fn allocate(
         arena: &mut ObjectArena,
-        external_bytes: usize,
+        (job, external_bytes): (JobId, usize),
         initialize: impl FnOnce(Box<MaybeUninit<Self>>) -> Result<Box<Self>, AxiomError>,
     ) -> Result<Box<Self>, AxiomError> {
-        let stage = arena.stage(size_of::<Self>() + external_bytes, || {
+        let stage = arena.stage_in((job, size_of::<Self>() + external_bytes), || {
             initialize(heap::allocate_uninit()?)
         })?;
         let Charged { mut value, charge } = stage.commit(arena);
@@ -61,9 +61,9 @@ impl<Q> Drop for Record<Q> {
 }
 
 impl Record<MessageQueue> {
-    pub(super) fn legacy(arena: &mut ObjectArena) -> Result<Box<Self>, AxiomError> {
+    pub(super) fn legacy(arena: &mut ObjectArena, job: JobId) -> Result<Box<Self>, AxiomError> {
         let slots = QUEUE_MESSAGES * size_of::<Message>();
-        Self::allocate(arena, slots, |backing| {
+        Self::allocate(arena, (job, slots), |backing| {
             let queue = heap::provision(slots, || MessageQueue::new(QUEUE_MESSAGES))
                 .map_err(|_| AxiomError::OutOfMemory)?;
             assert_eq!(queue.backing_bytes(), slots, "legacy queue charge");
@@ -91,8 +91,8 @@ impl NativeQueue {
         Self(None)
     }
 
-    pub(super) fn allocate(arena: &mut ObjectArena) -> Result<Self, AxiomError> {
-        Record::allocate(arena, 0, |backing| Ok(Self::initialize(backing)))
+    pub(super) fn allocate(arena: &mut ObjectArena, job: JobId) -> Result<Self, AxiomError> {
+        Record::allocate(arena, (job, 0), |backing| Ok(Self::initialize(backing)))
             .map(|record| Self(Some(record)))
     }
 

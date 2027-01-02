@@ -35,7 +35,7 @@ use mapping_table::{
 };
 use object_arena::ObjectId;
 
-use super::jobs::{Charge, Charged, Reservation, Root, Staged, finish_charge};
+use super::jobs::{Charge, Charged, JobId, Reservation, Staged, finish_charge};
 use super::word;
 use super::{
     Object, ObjectArena, arena_error, drop_reference, insert_memory, release, release_mapped,
@@ -365,12 +365,17 @@ pub(crate) struct Unpublished {
 }
 
 impl Unpublished {
+    #[cfg(feature = "qemu-test")]
     pub(crate) fn new() -> Result<Self, AxiomError> {
-        Self::with_limits(NATIVE_LIMITS)
+        Self::new_in(JobId::Root)
     }
 
-    fn with_limits(limits: Span) -> Result<Self, AxiomError> {
-        let reservation = with_objects(|arena, _| arena.reserve_charge(ROOT_BYTES));
+    pub(crate) fn new_in(job: JobId) -> Result<Self, AxiomError> {
+        Self::with_limits_in(job, NATIVE_LIMITS)
+    }
+
+    fn with_limits_in(job: JobId, limits: Span) -> Result<Self, AxiomError> {
+        let reservation = with_objects(|arena, _| arena.reserve_charge_in(job, ROOT_BYTES));
         Self::with_reserved_root(limits, reservation)
     }
 
@@ -440,7 +445,7 @@ impl Unpublished {
             .control
             .take()
             .unwrap_or_else(|| panic!("the draft owns its control"));
-        let charge = reserved.commit_part(control::BYTES, &mut arena.job);
+        let charge = reserved.commit_part(control::BYTES, arena);
         value.lock().root = Some(Charged {
             value: root,
             charge: arena.commit_charge(reserved),
@@ -470,18 +475,26 @@ impl Drop for Unpublished {
 }
 
 /// Creates an address space with no ranges. The caller owns its reference.
+#[cfg(feature = "qemu-test")]
 pub(crate) fn create() -> Result<ObjectId, AxiomError> {
-    publish(Unpublished::new()?)
+    create_in(JobId::Root)
+}
+
+pub(crate) fn create_in(job: JobId) -> Result<ObjectId, AxiomError> {
+    publish(job, Unpublished::new_in(job)?)
 }
 
 #[cfg(feature = "test-mem-negative")]
 pub(crate) fn create_wide() -> Result<ObjectId, AxiomError> {
-    publish(Unpublished::with_limits(crate::arch::paging::USER_LIMITS)?)
+    publish(
+        JobId::Root,
+        Unpublished::with_limits_in(JobId::Root, crate::arch::paging::USER_LIMITS)?,
+    )
 }
 
-fn publish(mut space: Unpublished) -> Result<ObjectId, AxiomError> {
+fn publish(job: JobId, mut space: Unpublished) -> Result<ObjectId, AxiomError> {
     with_objects(|arena, _| {
-        let slot = arena.reserve()?;
+        let slot = arena.reserve_in(job)?;
         Ok(space.publish(arena, slot))
     })
 }
@@ -506,36 +519,30 @@ pub(crate) fn change_user_page(
     )
 }
 
-fn space_and_job(
-    arena: &mut ObjectArena,
-    id: ObjectId,
-) -> Result<(LockGuard<'_, SpaceState>, &mut Root), AxiomError> {
-    let space = arena
-        .objects
-        .get(id)
-        .map_err(arena_error)?
-        .value
-        .as_address_space()?;
-    Ok((space, &mut arena.job))
+fn space_control(arena: &ObjectArena, id: ObjectId) -> Result<Control, AxiomError> {
+    let Object::AddressSpace(owner) = arena.get(id).map_err(arena_error)? else {
+        return Err(AxiomError::WrongKind);
+    };
+    Ok(owner.control())
 }
 
 fn grow_ranges<'a>(
-    (job, charge): (&mut Root, &mut Charge),
+    (arena, charge): (&mut ObjectArena, &mut Charge),
     growth: Growth<'a, ObjectId>,
     provision: &mut memory::heap::Provision<'_>,
 ) -> Result<Grown<'a>, Refusal> {
     let replaced = growth.replaced_bytes();
-    let reservation = job.reserve(growth.allocation_bytes());
+    let reservation = arena.reserve_charge_in(charge.payer(), growth.allocation_bytes());
     match growth.allocate_with(provision) {
         Ok(grown) => {
-            charge.merge(job.commit(reservation));
+            charge.merge(arena.commit_charge(reservation));
             if replaced != 0 {
-                charge.give_back_part(job_accounting::Usage::memory(replaced), job);
+                arena.refund_part(charge, replaced);
             }
             Ok(grown)
         }
         Err(error) => {
-            job.cancel(reservation);
+            reservation.cancel_in(arena);
             Err(error)
         }
     }
@@ -557,10 +564,15 @@ enum PrepareOutcome {
 impl SpaceState {
     fn prepare(
         &mut self,
-        (job, span, page, plan): (&mut Root, Span, Option<UserPage>, &mut Option<TablePlan>),
+        (arena, span, page, plan): (
+            &mut ObjectArena,
+            Span,
+            Option<UserPage>,
+            &mut Option<TablePlan>,
+        ),
         mark: impl FnOnce(
             &mut MappingTable<ObjectId>,
-            &mut Root,
+            &mut ObjectArena,
             &mut Charge,
             &mut memory::heap::Provision<'_>,
         ) -> Result<(), Refusal>,
@@ -571,7 +583,7 @@ impl SpaceState {
         if page.is_none() {
             mark(
                 &mut self.mappings,
-                job,
+                arena,
                 &mut root.charge,
                 &mut memory::heap::provision_room,
             )?;
@@ -582,17 +594,18 @@ impl SpaceState {
             root: root.value,
             span,
         };
+        let payer = root.charge.payer();
         let mut reservation = None;
         let result = memory::prepare_space_range(range, plan, |needed, provision| {
             if needed != 0 {
-                reservation = Some(job.reserve(to_usize(needed) * FRAME_BYTES));
+                reservation = Some(arena.reserve_charge_in(payer, to_usize(needed) * FRAME_BYTES));
             }
-            mark(&mut self.mappings, job, &mut root.charge, provision).map_err(Refused::from)
+            mark(&mut self.mappings, arena, &mut root.charge, provision).map_err(Refused::from)
         });
         match result {
             Ok(PrepareTables::Installed) => {
                 if let Some(reserved) = reservation {
-                    root.charge.merge(job.commit(reserved));
+                    root.charge.merge(arena.commit_charge(reserved));
                 }
                 Ok(PrepareOutcome::Ready(None))
             }
@@ -607,13 +620,13 @@ impl SpaceState {
             }
             Ok(PrepareTables::Continue) => {
                 if let Some(reserved) = reservation {
-                    job.cancel(reserved);
+                    reserved.cancel_in(arena);
                 }
                 Ok(PrepareOutcome::Continue)
             }
             Err(error) => {
                 if let Some(reserved) = reservation {
-                    job.cancel(reserved);
+                    reserved.cancel_in(arena);
                 }
                 Err(error)
             }
@@ -622,13 +635,17 @@ impl SpaceState {
 
     fn grow<R>(
         &mut self,
-        job: &mut Root,
-        edit: impl FnOnce(&mut MappingTable<ObjectId>, &mut Root, &mut Charge) -> Result<R, Refusal>,
+        arena: &mut ObjectArena,
+        edit: impl FnOnce(
+            &mut MappingTable<ObjectId>,
+            &mut ObjectArena,
+            &mut Charge,
+        ) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
         let Some(root) = &mut self.root else {
             panic!("a live address space must have page tables");
         };
-        edit(&mut self.mappings, job, &mut root.charge)
+        edit(&mut self.mappings, arena, &mut root.charge)
     }
 }
 
@@ -638,20 +655,21 @@ fn install_pending_step(
     mut pending: PendingTables,
 ) -> Result<Option<PendingTables>, AxiomError> {
     with_objects(|arena, _| {
-        let job = &mut arena.job;
-        let space = arena
-            .objects
-            .get(space)
-            .map_err(arena_error)
-            .and_then(|entry| entry.value.as_address_space());
-        let mut target = match space {
-            Ok(target) => target,
+        let control = match space_control(arena, space) {
+            Ok(control) => control,
             Err(error) => {
                 memory::cancel_table_promise(pending.remaining);
-                job.cancel(pending.reservation);
+                pending.reservation.cancel_in(arena);
                 return Err(error);
             }
         };
+        let mut target = control.lock();
+        if let Err(error) = target.check_live() {
+            drop(target);
+            memory::cancel_table_promise(pending.remaining);
+            pending.reservation.cancel_in(arena);
+            return Err(error);
+        }
         let Some(root) = &mut target.root else {
             panic!("a live address space must have page tables");
         };
@@ -665,14 +683,14 @@ fn install_pending_step(
         if added != 0 {
             let committed = pending
                 .reservation
-                .commit_part(to_usize(added) * FRAME_BYTES, job);
+                .commit_part(to_usize(added) * FRAME_BYTES, arena);
             root.charge.merge(committed);
         }
         drop(target);
         if done {
             if pending.remaining != 0 {
                 memory::cancel_table_promise(pending.remaining);
-                job.cancel(pending.reservation);
+                pending.reservation.cancel_in(arena);
             } else {
                 pending.reservation.finish(0);
             }
@@ -703,9 +721,11 @@ pub(crate) fn prepare_test_tables(space: ObjectId, span: Span) -> Result<(), Axi
     let mut plan = None;
     let mut pending = loop {
         let prepared = with_objects(|arena, _| {
-            let (mut target, job) = space_and_job(arena, space)?;
+            let control = space_control(arena, space)?;
+            let mut target = control.lock();
+            target.check_live()?;
             target.prepare(
-                (job, span, UserPage::new(Permissions::READ), &mut plan),
+                (arena, span, UserPage::new(Permissions::READ), &mut plan),
                 |_, _, _, _| Ok(()),
             )
         });
@@ -799,10 +819,10 @@ pub(crate) fn begin_map_with_plan(
         usage: Usage::Mapped(mapping),
     };
     let prepared = area.prepare(
-        (&mut arena.job, span, page, plan),
-        |mappings, job, charge, provision| {
+        (arena, span, page, plan),
+        |mappings, arena, charge, provision| {
             mappings.begin_map_with((region, placement), |growth| {
-                grow_ranges((job, charge), growth, provision)
+                grow_ranges((arena, charge), growth, provision)
             })
         },
     );
@@ -845,11 +865,13 @@ pub(crate) fn reserve(
     space: ObjectId,
     (target, length): (Target, u64),
 ) -> Result<Span, Refused> {
-    let (mut space, job) = space_and_job(arena, space)?;
+    let control = space_control(arena, space)?;
+    let mut space = control.lock();
+    space.check_live()?;
     let span = place(&space, target, length)?;
-    space.grow(job, |mappings, job, charge| {
+    space.grow(arena, |mappings, arena, charge| {
         mappings.reserve_with(span, |growth| {
-            grow_ranges((job, charge), growth, &mut memory::heap::provision_room)
+            grow_ranges((arena, charge), growth, &mut memory::heap::provision_room)
         })
     })?;
     Ok(span)
@@ -866,10 +888,12 @@ pub(crate) fn begin_unmap(
     space: ObjectId,
     (span, afterward): (Span, Afterward),
 ) -> Result<Change, Refused> {
-    let (mut target, job) = space_and_job(arena, space)?;
-    let split = target.grow(job, |mappings, job, charge| {
+    let control = space_control(arena, space)?;
+    let mut target = control.lock();
+    target.check_live()?;
+    let split = target.grow(arena, |mappings, arena, charge| {
         mappings.begin_unmap_with(span, |growth| {
-            grow_ranges((job, charge), growth, &mut memory::heap::provision_room)
+            grow_ranges((arena, charge), growth, &mut memory::heap::provision_room)
         })
     })?;
     drop(target);
@@ -914,13 +938,15 @@ pub(crate) fn begin_protect_with_plan(
     (span, permissions, plan): (Span, Permissions, &mut Option<TablePlan>),
 ) -> Result<Option<Change>, Refused> {
     check_registers_in(arena, space, span)?;
-    let (mut target, job) = space_and_job(arena, space)?;
+    let control = space_control(arena, space)?;
+    let mut target = control.lock();
+    target.check_live()?;
     let split = target.mappings.validate_protect(span, permissions)?;
     let tables = match target.prepare(
-        (job, span, UserPage::new(permissions), plan),
-        |mappings, job, charge, provision| {
+        (arena, span, UserPage::new(permissions), plan),
+        |mappings, arena, charge, provision| {
             mappings.begin_protect_with((span, permissions), |growth| {
-                grow_ranges((job, charge), growth, provision)
+                grow_ranges((arena, charge), growth, provision)
             })
         },
     )? {

@@ -480,7 +480,8 @@ pub(crate) fn map_stack(space: ObjectId, length: usize) -> Result<u64, AxiomErro
     let stack_pointer =
         abi::process::stack_pointer(length as u64).ok_or(AxiomError::InvalidArgument)?;
 
-    let pages = Pages::new(STACK_PAGES)?;
+    let job = objects::with_objects(|arena, _| arena.owner_job(space));
+    let pages = Pages::new_in(job, STACK_PAGES)?;
     address_space::reserve_page(space, guard)?;
     address_space::map_new_object(space, bottom, Permissions::READ_WRITE, pages)?;
     Ok(stack_pointer)
@@ -490,7 +491,8 @@ pub(crate) fn map_stack(space: ObjectId, length: usize) -> Result<u64, AxiomErro
 /// and returns the default entry point.
 #[cfg(feature = "qemu-test")]
 pub(crate) fn map_embedded(space: ObjectId) -> Result<u64, AxiomError> {
-    let mut pages = Pages::new(1)?;
+    let job = objects::with_objects(|arena, _| arena.owner_job(space));
+    let mut pages = Pages::new_in(job, 1)?;
     pages
         .write(0, programs::image())
         .ok_or(AxiomError::InvalidArgument)?;
@@ -513,7 +515,23 @@ impl UserContext {
 
     /// A process with the embedded test programs mapped at `CODE_BASE`.
     pub(crate) fn new() -> Result<Self, AxiomError> {
-        let process = process::spawn(ProgramImage::Embedded, &[]).map_err(|error| match error {
+        Self::from_source(process::GrantSource::Kernel)
+    }
+
+    #[cfg(feature = "test-jobs-root")]
+    pub(crate) fn in_job(job: objects::jobs::JobId) -> Result<Self, AxiomError> {
+        Self::from_source(process::GrantSource::KernelInJob(job))
+    }
+
+    fn from_source(source: process::GrantSource) -> Result<Self, AxiomError> {
+        let process = process::spawn_kernel(process::NewProcess {
+            image: ProgramImage::Embedded,
+            args: &[],
+            grants: &[],
+            source,
+            name: abi::process::Name::EMPTY,
+        })
+        .map_err(|error| match error {
             LoadError::Map(error) => error,
             LoadError::Invalid(_) | LoadError::NotFound => AxiomError::InvalidArgument,
         })?;

@@ -1297,10 +1297,15 @@ and `handles` QEMU cases check these rules.
   iteratively; at most one chain per active in-flight payload can briefly outlive
   a freed job (`<= 1,792` bytes across CPUs, 0 at quiet recount checkpoints).
   Each wait set contributes its record and full prepaid slot and timer
-  backing. Each device pin contributes its pinned bytes to the pinned
-  counter. Its table sits in the boot-allocated registry and adds no heap
-  charge. The debug recount checks every job's `own_bytes`, subtree totals,
-  `child_jobs`, and IPC usage against live objects and children.
+  backing. Each device pin contributes its pinned bytes to the requesting
+  process's job. Every process carries its `JobId` (inherited on `spawn` and
+  `process_create`), counts up ancestors from `publish` to `process::end`, and
+  keeps its job alive until `reaper::release_settled` frees `PROCESS_BYTES`.
+  Every object, page table, range, handle slab, member chunk, thread resource,
+  channel, and IPC allocation charges its ADR 0048/0072 job (local IPC reads
+  immutable `Pair` and locked `ProcessLocal`, cloning no `Arc` at depth 1).
+  The debug recount checks every job's `own_bytes`, subtree totals,
+  `child_jobs`, live `processes`, and IPC usage.
 - **J2. The charge follows the resource.** Draft processes, staged roots
   with their initial table frames, kernel stacks, and
   memory objects with their frame promises stay reserved under `OBJECTS`

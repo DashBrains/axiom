@@ -82,8 +82,8 @@ impl IpcPayer {
     pub(crate) const ROOT: Self = Self(None);
 
     /// Resolves the job of the endpoint or calling thread that owns the backing.
-    pub(crate) fn of(_arena: &ObjectArena, _owner: ObjectId) -> Self {
-        Self::ROOT
+    pub(crate) fn of(arena: &ObjectArena, owner: ObjectId) -> Self {
+        arena.ipc_payer(arena.owner_job(owner))
     }
 
     #[cfg_attr(
@@ -243,6 +243,7 @@ impl Job {
 /// Inline root job on `ObjectArena` for a zero-lookup depth-1 fast path.
 pub(super) struct Root {
     pub(super) totals: Totals,
+    pub(super) processes: u32,
     pub(super) child_jobs: u32,
 }
 
@@ -298,6 +299,7 @@ impl Root {
     pub(super) const fn new() -> Self {
         Self {
             totals: Totals::EMPTY,
+            processes: 0,
             child_jobs: 0,
         }
     }
@@ -314,10 +316,6 @@ impl Root {
     pub(super) fn commit(&mut self, reserved: Reservation) -> Charge {
         let [charge] = reserved.0.commit(self);
         charge
-    }
-
-    pub(super) fn cancel(&mut self, reserved: Reservation) {
-        reserved.0.cancel(self);
     }
 }
 
@@ -349,8 +347,12 @@ impl Reservation {
         arena.update_own_bytes(payer, |n| n - bytes);
     }
 
-    pub(super) fn commit_part(&mut self, bytes: usize, job: &mut Root) -> Charge {
-        self.0.commit_part(Usage::memory(bytes), job)
+    pub(crate) fn payer(&self) -> JobId {
+        self.0.payer()
+    }
+
+    pub(super) fn commit_part(&mut self, bytes: usize, arena: &mut ObjectArena) -> Charge {
+        self.0.commit_part(Usage::memory(bytes), arena)
     }
 
     pub(crate) fn finish(self, refused_bytes: usize) {
@@ -555,6 +557,24 @@ impl ObjectArena {
         }
     }
 
+    pub(crate) fn adjust_processes(&mut self, mut job: JobId, delta: i32) {
+        loop {
+            let (procs, next) = match job {
+                JobId::Root => (&mut self.job.processes, None),
+                JobId::Child(id) => {
+                    let e = self.job_mut(id);
+                    debug_assert!(e.is_active(), "process count on inactive job");
+                    (&mut e.processes, Some(e.parent))
+                }
+            };
+            *procs = procs
+                .checked_add_signed(delta)
+                .unwrap_or_else(|| panic!("job process count underflow"));
+            let Some(parent) = next else { return };
+            job = parent;
+        }
+    }
+
     fn reserve_usage_in(&mut self, job: JobId, usage: Usage) -> Reservation {
         let reserved = Request::new(job, usage)
             .reserve(self)
@@ -571,8 +591,8 @@ impl ObjectArena {
         self.reserve_usage_in(job, Usage::memory(bytes))
     }
 
-    pub(crate) fn reserve_pinned(&mut self, bytes: usize) -> Reservation {
-        self.reserve_usage_in(JobId::Root, Usage::pinned(bytes))
+    pub(crate) fn reserve_pinned_in(&mut self, job: JobId, bytes: usize) -> Reservation {
+        self.reserve_usage_in(job, Usage::pinned(bytes))
     }
 
     /// Reserves before acquiring backing. The resulting charge stays with the
@@ -582,7 +602,15 @@ impl ObjectArena {
         bytes: usize,
         allocate: impl FnOnce() -> Result<T, E>,
     ) -> Result<Staged<T>, E> {
-        let reserved = self.reserve_charge(bytes);
+        self.stage_in((JobId::Root, bytes), allocate)
+    }
+
+    pub(crate) fn stage_in<T, E>(
+        &mut self,
+        (job, bytes): (JobId, usize),
+        allocate: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Staged<T>, E> {
+        let reserved = self.reserve_charge_in(job, bytes);
         match allocate() {
             Ok(value) => Ok(Staged { value, reserved }),
             Err(error) => {
@@ -594,9 +622,10 @@ impl ObjectArena {
 
     pub(crate) fn allocate_record<T>(
         &mut self,
+        job: JobId,
         allocate: impl FnOnce() -> Result<Box<[T; 1]>, AxiomError>,
     ) -> Result<Record<T>, AxiomError> {
-        let staged = self.stage(size_of::<T>(), allocate)?;
+        let staged = self.stage_in((job, size_of::<T>()), allocate)?;
         Ok(staged.commit(self))
     }
 
@@ -711,7 +740,7 @@ impl ObjectArena {
                 self.job.totals.committed,
                 IpcUsage::decode(IPC_USAGE.load(Ordering::Relaxed)),
                 POLICY_ALL,
-                0,
+                self.job.processes,
             ),
             JobId::Child(id) => {
                 let Ok(Object::Job(entry)) = self.get(id) else {
@@ -738,7 +767,9 @@ impl ObjectArena {
             reserved: 0,
         })
     }
+}
 
+impl ObjectArena {
     pub(crate) fn ipc_payer(&self, job: JobId) -> IpcPayer {
         match job {
             JobId::Root => IpcPayer::ROOT,
@@ -828,20 +859,31 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
         let mut resident_roots = 0;
         let mut page_frames = 0;
         let mut stacks = 0;
-        for (_, object) in arena.iter() {
-            if matches!(object, Object::Job(_)) {
+        let mut root_procs = 0u32;
+        let mut child_tables = 0u64;
+        let mut child_entries = alloc::vec::Vec::new();
+        for (_, entry) in arena.objects.iter() {
+            let payer = entry.charge.payer();
+            if matches!(entry.value, Object::Job(_)) {
                 continue;
             }
-            let backing = match object {
+            let mut entry_ipc = IpcUsage::default();
+            let mut live_proc = 0u32;
+            let backing = match &entry.value {
                 Object::Process(process) => {
                     let [record] = process.as_ref();
+                    assert_eq!(record.job, payer, "process job differs from slot payer");
+                    live_proc = u32::from(matches!(
+                        record.state,
+                        super::ProcessState::Ready | super::ProcessState::Running
+                    ));
                     let state = record.lock_handles();
                     state.handles.recount_prepared(arena);
                     state.local.recount_members(arena);
                     for call in state.local.active_calls() {
                         let (records, payload) = call.usage();
-                        ipc.records += records;
-                        ipc.payload += payload;
+                        entry_ipc.records += records;
+                        entry_ipc.payload += payload;
                     }
                     size_of_val(process.as_ref()) + state.backing_bytes()
                 }
@@ -868,9 +910,23 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                     record.backing_bytes()
                 }
                 Object::AddressSpace(space) => {
-                    let state = space.lock();
-                    resident_roots += usize::from(state.resident_root().is_some());
-                    space.backing_bytes() + state.mappings().backing_bytes()
+                    let (resident, mut bytes) = {
+                        let state = space.lock();
+                        (
+                            state.resident_root(),
+                            space.backing_bytes() + state.mappings().backing_bytes(),
+                        )
+                    };
+                    if let Some(root) = resident {
+                        resident_roots += 1;
+                        if payer != JobId::Root {
+                            let t = memory::user_table_count(root)
+                                .unwrap_or_else(|| panic!("live space missing from root registry"));
+                            child_tables += t;
+                            bytes += memory::to_usize(t) * memory::frame::FRAME_BYTES;
+                        }
+                    }
+                    bytes
                 }
                 Object::Memory(memory) => memory.pages().map_or(0, |pages| {
                     let (frames, list) = pages.backing();
@@ -878,9 +934,7 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                     list + memory::to_usize(frames) * memory::frame::FRAME_BYTES
                 }),
                 Object::Channel(endpoint) => {
-                    let usage = endpoint.ipc_usage();
-                    ipc.payload += usage.payload;
-                    ipc.records += usage.records;
+                    entry_ipc = endpoint.ipc_usage();
                     endpoint.backing_bytes()
                 }
                 Object::Job(_)
@@ -896,9 +950,17 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                 | Object::Interrupt(_)
                 | Object::FaultPort(_) => 0,
             };
-            committed = committed
-                .checked_add(Usage::memory(ObjectArena::SLOT_BYTES + backing))
-                .unwrap_or_else(|| panic!("live resource sizes fit"));
+            let bytes = ObjectArena::SLOT_BYTES + backing;
+            if payer == JobId::Root {
+                committed = committed
+                    .checked_add(Usage::memory(bytes))
+                    .unwrap_or_else(|| panic!("live resource sizes fit"));
+                ipc.payload += entry_ipc.payload;
+                ipc.records += entry_ipc.records;
+                root_procs += live_proc;
+            } else {
+                child_entries.push((payer, Usage::memory(bytes), entry_ipc, live_proc));
+            }
         }
 
         let (draft_frames, draft_promised, draft_bytes) =
@@ -957,7 +1019,14 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
         );
 
         super::wait_set::recount_closed(arena);
-        let pinned_bytes = crate::devices::registry::recount_devices(arena);
+        let mut pinned_bytes = 0usize;
+        crate::devices::registry::recount_devices(arena, |job, bytes| {
+            if job == JobId::Root {
+                pinned_bytes += bytes;
+            } else {
+                child_entries.push((job, Usage::pinned(bytes), IpcUsage::default(), 0));
+            }
+        });
 
         let root_backing = memory::root_registry_bytes();
         assert_eq!(
@@ -969,7 +1038,8 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             "the root registry charge differs from its backing",
         );
         let root_bytes = root_backing
-            + (memory::to_usize(tables) - private.staged_roots) * memory::frame::FRAME_BYTES;
+            + (memory::to_usize(tables - child_tables) - private.staged_roots)
+                * memory::frame::FRAME_BYTES;
         let mut detached_queue_bytes = 0;
         for queue in private.detached_queues.into_iter().flatten() {
             let (fixed, payload, _) = queue.chain_backing();
@@ -1002,17 +1072,21 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                     committed,
                 },
                 ipc,
+                root_procs,
             ),
-            private.extra_charges,
+            (&child_entries, private.extra_charges),
         )
     })
 }
 
 #[cfg(feature = "job-recount")]
+type ChildEntry = (JobId, Usage, IpcUsage, u32);
+
+#[cfg(feature = "job-recount")]
 fn recount_job_tree(
     arena: &ObjectArena,
-    (root_own, root_ipc): (Totals, IpcUsage),
-    extra: &[(JobId, Totals, IpcUsage)],
+    (root_own, root_ipc, root_procs): (Totals, IpcUsage, u32),
+    (children, extra): (&[ChildEntry], &[(JobId, Totals, IpcUsage)]),
 ) -> Totals {
     use alloc::vec::Vec;
 
@@ -1025,9 +1099,10 @@ fn recount_job_tree(
         totals: Totals,
         ipc: IpcUsage,
         children: u32,
+        processes: u32,
     }
     impl Row {
-        fn add(&mut self, t: Totals, i: IpcUsage) {
+        fn add(&mut self, t: Totals, (i, p): (IpcUsage, u32)) {
             let add_u = |a: Usage, b: Usage| a.checked_add(b).unwrap_or_else(|| panic!("fits"));
             self.totals = Totals {
                 reserved: add_u(self.totals.reserved, t.reserved),
@@ -1035,6 +1110,7 @@ fn recount_job_tree(
             };
             self.ipc.payload += i.payload;
             self.ipc.records += i.records;
+            self.processes += p;
         }
     }
     fn find(rows: &mut [Row], job: JobId) -> &mut Row {
@@ -1047,6 +1123,7 @@ fn recount_job_tree(
         depth: 1,
         totals: root_own,
         ipc: root_ipc,
+        processes: root_procs,
         ..Row::default()
     }]);
     for (id, obj) in arena.iter() {
@@ -1071,19 +1148,37 @@ fn recount_job_tree(
                     reserved: Usage::memory(0),
                     committed: Usage::memory(job_cost),
                 },
-                IpcUsage::default(),
+                (IpcUsage::default(), 0),
             );
         }
     }
-    for &(job, t, i) in extra {
-        let r = find(&mut rows, job);
+    let credit = |rows: &mut [Row], job, t: Totals, ip| {
+        let r = find(rows, job);
         r.own_bytes += usage_bytes(t.reserved) + usage_bytes(t.committed);
-        r.add(t, i);
+        r.add(t, ip);
+    };
+    let zero = Usage::memory(0);
+    for &(job, committed, i, procs) in children {
+        credit(
+            &mut rows,
+            job,
+            Totals {
+                reserved: zero,
+                committed,
+            },
+            (i, procs),
+        );
+    }
+    for &(job, t, i) in extra {
+        credit(&mut rows, job, t, (i, 0));
     }
     rows.sort_unstable_by_key(|a| core::cmp::Reverse(a.depth));
     for i in 0..rows.len() {
-        if let Some((pid, t, ipc)) = rows.get(i).and_then(|r| Some((r.parent?, r.totals, r.ipc))) {
-            find(&mut rows, pid).add(t, ipc);
+        if let Some((pid, t, ipc, procs)) = rows
+            .get(i)
+            .and_then(|r| Some((r.parent?, r.totals, r.ipc, r.processes)))
+        {
+            find(&mut rows, pid).add(t, (ipc, procs));
         }
     }
     let mut root = Totals::EMPTY;
@@ -1091,8 +1186,13 @@ fn recount_job_tree(
         match r.id {
             JobId::Root => {
                 assert_eq!(
-                    (arena.job.totals, ipc_usage(), arena.job.child_jobs),
-                    (r.totals, r.ipc, r.children)
+                    (
+                        arena.job.totals,
+                        ipc_usage(),
+                        arena.job.child_jobs,
+                        arena.job.processes
+                    ),
+                    (r.totals, r.ipc, r.children, r.processes)
                 );
                 let committed = r
                     .totals
@@ -1110,8 +1210,14 @@ fn recount_job_tree(
                 };
                 let [e] = entry.as_ref();
                 assert_eq!(
-                    (e.own_bytes, e.totals, e.ipc.usage(), e.child_jobs),
-                    (r.own_bytes, r.totals, r.ipc, r.children)
+                    (
+                        e.own_bytes,
+                        e.totals,
+                        e.ipc.usage(),
+                        e.child_jobs,
+                        e.processes
+                    ),
+                    (r.own_bytes, r.totals, r.ipc, r.children, r.processes)
                 );
             }
         }

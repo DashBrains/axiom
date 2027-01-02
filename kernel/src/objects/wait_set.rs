@@ -155,10 +155,11 @@ pub(crate) fn create(
     }
 
     handles.check_room(1)?;
+    let job = handles.job();
     let entry_bytes = entry_backing(Set::allocation_sizes(capacity));
     let total_bytes = size_of::<WaitSet>() + entry_bytes;
     let set = arena.ensure_slots(1, |arena| {
-        let staged = arena.stage(total_bytes, || {
+        let staged = arena.stage_in((job, total_bytes), || {
             let entries = crate::memory::heap::provision(entry_bytes, || Set::new(owner, capacity))
                 .map_err(|_| AxiomError::OutOfMemory)?;
             debug_assert_eq!(entry_backing(entries.backing_sizes()), entry_bytes);
@@ -175,7 +176,7 @@ pub(crate) fn create(
         }
         Ok(staged.commit(arena))
     })?;
-    let id = arena.insert(Object::WaitSet(set))?;
+    let id = arena.insert_in(job, Object::WaitSet(set))?;
     let handle = handles
         .insert(Access::new(ObjectKind::WaitSet, RIGHTS), id)
         .inspect_err(|_| drop_reference(arena, id))?;

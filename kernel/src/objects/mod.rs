@@ -190,8 +190,16 @@ impl ObjectArena {
         Ok(())
     }
 
+    #[cfg(feature = "test-smp-ipc")]
     pub(crate) fn reserve_scheduler_slot(
         &mut self,
+    ) -> Result<(ThreadPlace, jobs::Reservation), AxiomError> {
+        self.reserve_scheduler_slot_in(JobId::Root)
+    }
+
+    pub(crate) fn reserve_scheduler_slot_in(
+        &mut self,
+        job: JobId,
     ) -> Result<(ThreadPlace, jobs::Reservation), AxiomError> {
         if !scheduler::has_free_slot() {
             return Err(AxiomError::OutOfMemory);
@@ -215,7 +223,7 @@ impl ObjectArena {
             job_accounting::Usage::memory(scheduler::THREAD_SLOT_BYTES),
             &mut self.job,
         );
-        let reserved = self.job.reserve(scheduler::THREAD_SLOT_BYTES);
+        let reserved = self.reserve_charge_in(job, scheduler::THREAD_SLOT_BYTES);
         Ok((place, reserved))
     }
 
@@ -225,8 +233,8 @@ impl ObjectArena {
         reserved: jobs::Reservation,
     ) {
         scheduler::release_created(place);
-        let charge = self.job.commit(reserved);
-        self.add_scheduler_vacant(charge);
+        let charge = self.commit_charge(reserved);
+        self.return_scheduler_slot_charge(charge);
     }
 
     fn transfer_to_root(&mut self, charge: Charge) -> Charge {
@@ -252,12 +260,13 @@ impl ObjectArena {
 
     pub(crate) fn reserve_kernel_stack_charge(
         &mut self,
+        job: JobId,
         alloc: process::usermode::AllocatedStack,
     ) -> jobs::Reservation {
         if alloc.from_cache {
             self.give_back_stack_cache(process::usermode::KERNEL_STACK_BYTES);
         }
-        self.job.reserve(process::usermode::KERNEL_STACK_BYTES)
+        self.reserve_charge_in(job, process::usermode::KERNEL_STACK_BYTES)
     }
 
     pub(crate) fn return_kernel_stack_charge(&mut self, slot: usize, charge: Charge) {
@@ -274,7 +283,7 @@ impl ObjectArena {
     }
 
     pub(crate) fn cancel_kernel_stack(&mut self, slot: usize, reserved: jobs::Reservation) {
-        let charge = self.job.commit(reserved);
+        let charge = self.commit_charge(reserved);
         self.return_kernel_stack_charge(slot, charge);
         process::usermode::release_kernel_stack(slot);
     }
@@ -362,21 +371,37 @@ impl ObjectArena {
         self.objects.references(id)
     }
 
-    pub(crate) fn reserve(&mut self) -> Result<ObjectReservation, AxiomError> {
-        self.ensure_slots(1, |_| Ok(()))?;
-        Ok(self.reserve_installed())
+    pub(crate) fn owner_job(&self, id: ObjectId) -> JobId {
+        self.objects
+            .get(id)
+            .unwrap_or_else(|_| panic!("missing object for job lookup"))
+            .charge
+            .payer()
     }
 
-    pub(crate) fn reserve_pair(&mut self) -> [ObjectReservation; 2] {
+    pub(crate) fn process_job(&self, id: ObjectId) -> Result<JobId, AxiomError> {
+        Ok(self.get(id).map_err(arena_error)?.as_process()?.job)
+    }
+
+    #[cfg(feature = "test-jobs-root")]
+    pub(crate) fn reserve(&mut self) -> Result<ObjectReservation, AxiomError> {
+        self.reserve_in(JobId::Root)
+    }
+
+    pub(crate) fn reserve_in(&mut self, job: JobId) -> Result<ObjectReservation, AxiomError> {
+        self.ensure_slots(1, |_| Ok(()))?;
+        Ok(self.reserve_installed_in(job))
+    }
+
+    pub(crate) fn reserve_pair(&mut self, job: JobId) -> [ObjectReservation; 2] {
         assert!(
             self.objects.has_free_slots(2),
             "both object slots are ready"
         );
-        [self.reserve_installed(), self.reserve_installed()]
-    }
-
-    fn reserve_installed(&mut self) -> ObjectReservation {
-        self.reserve_installed_in(JobId::Root)
+        [
+            self.reserve_installed_in(job),
+            self.reserve_installed_in(job),
+        ]
     }
 
     pub(super) fn reserve_installed_in(&mut self, job: JobId) -> ObjectReservation {
@@ -415,7 +440,11 @@ impl ObjectArena {
     }
 
     pub(crate) fn insert(&mut self, value: Object) -> Result<ObjectId, AxiomError> {
-        match self.reserve() {
+        self.insert_in(JobId::Root, value)
+    }
+
+    pub(crate) fn insert_in(&mut self, job: JobId, value: Object) -> Result<ObjectId, AxiomError> {
+        match self.reserve_in(job) {
             Ok(reserved) => Ok(self.fill_reserved(reserved, value)),
             Err(error) => {
                 self.drop_unshared(value);
@@ -877,6 +906,7 @@ impl Object {
 /// space and to its created and live threads. Each live thread holds a
 /// reference to it in turn, until the thread has stopped.
 pub(crate) struct Process {
+    pub job: JobId,
     pub control: HandleControl,
     /// `None` once the teardown has released it. No thread is left then.
     pub address_space: Option<ObjectId>,
@@ -1066,10 +1096,10 @@ pub(crate) fn insert_memory(
     arena: &mut ObjectArena,
     pages: &mut Option<Pages>,
 ) -> Result<ObjectId, AxiomError> {
-    if pages.is_none() {
+    let Some(staged) = pages.as_ref() else {
         return Err(AxiomError::OutOfMemory);
-    }
-    let reserved = arena.reserve()?;
+    };
+    let reserved = arena.reserve_in(staged.payer())?;
     let mut pages = pages
         .take()
         .unwrap_or_else(|| panic!("the pages are staged"));
