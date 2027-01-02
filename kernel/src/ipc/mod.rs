@@ -130,12 +130,7 @@ impl Payload {
 
     pub(crate) fn allocate(payer: IpcPayer, length: usize) -> Result<Self, AxiomError> {
         let [charge] = IpcCharge::reserve([(payer, Self::usage(length)?)])?;
-        Self::allocate_reserved(length, charge)
-    }
-
-    pub(crate) fn allocate_reserved(length: usize, charge: IpcCharge) -> Result<Self, AxiomError> {
-        let value = Self::allocate_buffer(length, &charge)?;
-        Ok(Self(Charged { value, charge }))
+        Self::allocate_charged(length, (charge, crate::memory::heap::Growth::Allowed))
     }
 
     pub(crate) fn allocate_local(length: usize) -> Result<Self, AxiomError> {
@@ -144,11 +139,19 @@ impl Payload {
         Ok(Self(Charged { value, charge }))
     }
 
+    pub(crate) fn allocate_charged(
+        length: usize,
+        (charge, growth): (IpcCharge, crate::memory::heap::Growth),
+    ) -> Result<Self, AxiomError> {
+        let value = Self::allocate_buffer(length, (&charge, growth))?;
+        Ok(Self(Charged { value, charge }))
+    }
+
     pub(crate) fn allocate_buffer(
         length: usize,
-        charge: &IpcCharge,
+        (charge, growth): (&IpcCharge, crate::memory::heap::Growth),
     ) -> Result<Vec<u8>, AxiomError> {
-        Self::buffer_with(length, charge, crate::memory::heap::allocate_bytes)
+        Self::buffer_with(length, charge, |capacity| growth.allocate_buffer(capacity))
     }
 
     fn buffer_with(
@@ -244,8 +247,8 @@ impl NativeBinding {
     /// The endpoint that supplied this binding must stay live for the borrow.
     pub(crate) unsafe fn borrow<'a>(self) -> BoundEnd<'a> {
         BoundEnd {
-            // SAFETY: the live endpoint retains the stable pair control.
-            pair: unsafe { self.pair.as_ref() },
+            pair: self.pair,
+            _live: core::marker::PhantomData,
             side: self.side,
             peer: self.peer,
             limits: self.limits,
@@ -254,7 +257,8 @@ impl NativeBinding {
 }
 
 pub(crate) struct BoundEnd<'a> {
-    pair: &'a Shared,
+    pair: NonNull<Shared>,
+    _live: core::marker::PhantomData<&'a Shared>,
     side: Side,
     pub(crate) peer: ObjectId,
     pub(crate) limits: Limits,
@@ -351,10 +355,12 @@ impl LockedEnd<'_> {
 
 impl BoundEnd<'_> {
     pub(crate) fn lock(&self) -> LockedEnd<'_> {
+        // SAFETY: the live table binding retains the shared pair for this borrow.
+        let pair = unsafe { self.pair.as_ref() };
         LockedEnd {
-            control: self.pair,
+            control: pair,
             side: self.side,
-            pair: self.pair.lock(),
+            pair: pair.lock(),
         }
     }
 
@@ -362,10 +368,21 @@ impl BoundEnd<'_> {
         let owner = endpoint(arena, id)
             .and_then(|end| end.pair_owner().ok())
             .unwrap_or_else(|| panic!("the validated native endpoint disappeared"));
-        debug_assert!(
-            core::ptr::eq(Arc::as_ptr(&owner.control), self.pair) && owner.side == self.side
-        );
+        debug_assert!(Arc::as_ptr(&owner.control) == self.pair.as_ptr() && owner.side == self.side);
         owner
+    }
+
+    pub(crate) fn pin_local(&self) -> PairOwner {
+        let raw = self.pair.as_ptr();
+        // SAFETY: the raw pointer came from Arc::into_raw_with_allocator and the binding
+        // keeps its original strong reference live throughout this borrow.
+        unsafe { Arc::increment_strong_count_in(raw, pair::PairAllocator) };
+        // SAFETY: this Arc owns the strong count just added with the same allocator.
+        let control = unsafe { Arc::from_raw_in(raw, pair::PairAllocator) };
+        PairOwner {
+            control,
+            side: self.side,
+        }
     }
 }
 
@@ -596,8 +613,13 @@ impl Endpoint {
         let Messages::Native(end) = &self.messages else {
             return Err(AxiomError::Unsupported);
         };
+        let (raw, allocator) = Arc::into_raw_with_allocator(Arc::clone(&end.control));
+        // SAFETY: this takes back the ownership of the clone just converted.
+        // The live end keeps the allocation valid for the cached pointer.
+        drop(unsafe { Arc::from_raw_in(raw, allocator) });
         Ok(NativeBinding {
-            pair: NonNull::from(&*end.control),
+            pair: NonNull::new(raw.cast_mut())
+                .unwrap_or_else(|| panic!("a live Arc has a nonnull pointer")),
             side: end.side,
             peer: self.peer,
             limits: end.limits,

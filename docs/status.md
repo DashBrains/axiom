@@ -1,5 +1,29 @@
 # Axiom status
 
+## M44 object locks, step 6g part 2. Local native call start
+
+Complete. An eligible native call validates under Process and Space, stages
+the request from the mapped heap, and publishes its ID, queue entry, first
+wait and server wake under Pair. A pre-commit refusal retries the global
+validation after freeing the draft. A later refusal resumes the same call.
+
+`syscall/message_call` shares staging across both starts and owns the first
+park. `ipc` pins the borrowed Pair and `memory/heap` selects mapped-only
+allocation. `objects/handles` lends the prepared reference. The `msg-call`
+and `smp-ipc` fixtures check refusal, peer loss and the server wake under
+a held global lock. ADR 0071 and the channel invariants record the rules.
+
+With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
+and `/bin/bash tools/test-serial.sh --release` each passed the 22 cases
+listed in part 1 in 34 boots. Debug used default debug info. The deepest
+stacks in `msg-call` and four-vCPU `smp-ipc` left 1,288 and
+1,128 bytes free. `/bin/bash tools/ci.sh checks` passed. The tests
+caught three deliberate faults in deadline, first wait and Pair ordering.
+
+The one-vCPU release TCG echo fell from 15,027 to 13,451 guest
+instructions and from three `OBJECTS` holds to zero. The 32-byte and
+8,192-byte ordinary round trips retained their part 1 instruction counts.
+
 ## M44 object locks, step 6g part 1. Prepared call references
 
 Complete. Process caches four counted endpoint references for native calls.

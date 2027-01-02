@@ -38,6 +38,7 @@ pub(in crate::syscall) mod counts {
 
     pub(super) static SENDS: AtomicUsize = AtomicUsize::new(0);
     pub(super) static REPLIES: AtomicUsize = AtomicUsize::new(0);
+    pub(in crate::syscall) static STARTS: AtomicUsize = AtomicUsize::new(0);
     pub(in crate::syscall) static DELIVERIES: AtomicUsize = AtomicUsize::new(0);
     pub(in crate::syscall) static PARKS: AtomicUsize = AtomicUsize::new(0);
     pub(super) static RECEIVES: AtomicUsize = AtomicUsize::new(0);
@@ -69,13 +70,17 @@ pub(in crate::syscall) mod counts {
         )
     }
 
+    pub(crate) fn call_starts() -> usize {
+        STARTS.load(Relaxed)
+    }
+
     pub(crate) fn fallbacks(reason: Fallback) -> usize {
         reason_counter(reason).load(Relaxed)
     }
 }
 
 #[cfg(feature = "test-smp-ipc")]
-pub(crate) use counts::{call_commits, commits, fallbacks};
+pub(crate) use counts::{call_commits, call_starts, commits, fallbacks};
 
 pub(super) fn send((caller, handle): (ObjectId, Handle), bytes: (u64, u64), count: u64) -> bool {
     let result = if count == 0 {

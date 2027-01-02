@@ -703,6 +703,8 @@ request payload. The caller endpoint's job pays for the ID table.
 The calling thread's job pays for the reserved reply and handle slots.
 It assigns a request ID and restores the caller's ID on delivery. The
 matching reply can arrive while the caller's ordinary queue is full.
+Warm byte-only starts can stage the batch from the mapped heap under the
+local owners. A refusal frees the draft before global validation retries.
 After the request enters the queue, a failure returns `OutcomeUnknown`.
 A deadline that passes never establishes whether the service acted. The counting and
 network services use a write-only connect grant for clients, accept the

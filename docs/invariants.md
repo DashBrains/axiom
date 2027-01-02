@@ -2146,7 +2146,9 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     of an oversized reply, loss of the peer's reader or last writer, and
     close or move of the caller's handle wake a waiting call. The
     scheduler also wakes it at its deadline. A call rechecks its reply,
-    handle, peer, and deadline under `OBJECTS` before parking again.
+    handle, peer, and deadline under the round's owners before parking again.
+    A local start links its first wait and wakes the server in the Pair hold
+    that publishes the request. The caller drops all guards before parking.
 - **X4 — Refusals change nothing.**
   - The send and receive failure tables in [ADR 0046](adr/0046-handles-and-messages.md)
     apply in order. A refused send keeps the source handles and the queue.
@@ -2161,6 +2163,10 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     it queues the request. Once queued, all failures return
     `OutcomeUnknown`. Delivery uses the saved reply and output buffers
     and can wait for absent output pages until the original deadline.
+  - Local call admission requires an unwatched pair, present pages,
+    an idle prepared reference, and zero request transfers and reply slots.
+    A discarded draft frees its mapped heap allocations and returns its
+    batch charge before the global path checks the request again.
 - **X5 — Endpoint transfer cannot form a cycle (M18, ADR 0021).** An
   endpoint `W` enters destination `D`'s queue only if `W` is not `D`,
   `W`'s queue holds no endpoints, and `D` sits in no queue. Each endpoint

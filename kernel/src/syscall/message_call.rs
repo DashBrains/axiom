@@ -22,6 +22,7 @@ use crate::ipc::{
     self, Interest, NativeMessage, PairOwner, Payload,
     calls::{self, Active, Call, Entries, Phase},
 };
+use crate::memory::heap::Growth;
 use crate::objects::jobs::{IpcCharge, IpcPayer, IpcRecord, IpcUsage};
 use crate::objects::wait::CallError;
 use crate::objects::{
@@ -32,6 +33,8 @@ use crate::scheduler::{self, Block, RunningClaim, ThreadPlace};
 
 const ACCESS: Access = Access::new(ObjectKind::Channel, Rights::READ.union(Rights::WRITE));
 
+mod start_local;
+
 /// `channel_call(endpoint, request, deadline)`. A deadline that has passed ends
 /// the call as one that passes during it does: `TimedOut` without an effect,
 /// after every refusal that does not need an absent page.
@@ -40,11 +43,20 @@ pub(super) fn call(caller: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
     let deadline = tick_of_deadline(deadline);
     let handle = user_handle(raw)?;
     let mut reply = None;
-    let thread = begin(caller, handle, (pointer, deadline, &mut reply))?;
+    let local = start_local::start((caller, handle), (pointer, deadline, &mut reply));
+    #[cfg(feature = "test-smp-ipc")]
+    local::counts::record(&local::counts::STARTS, local.map(|_| ()));
+    let (thread, first_park) = match local {
+        Ok((thread, block)) => (thread, Some(block)),
+        Err(_) => (
+            begin(caller, handle, (pointer, deadline, &mut reply))?,
+            None,
+        ),
+    };
     let Some(reply) = reply.as_ref() else {
         panic!("a committed call has no output buffers");
     };
-    finish_call(caller, thread, (deadline, reply))
+    finish_call(caller, thread, (deadline, reply, first_park))
 }
 
 #[inline(never)]
@@ -94,9 +106,9 @@ fn start(
 fn finish_call(
     caller: ObjectId,
     thread: ObjectId,
-    (deadline, output): (u64, &Outputs),
+    (deadline, output, first_park): (u64, &Outputs, Option<Block>),
 ) -> Result<u64, CallError> {
-    let continuation = continue_local(caller, thread, output);
+    let continuation = continue_local(caller, thread, (output, first_park));
     let delivered = match continuation {
         Ok(()) => Ok(()),
         Err(reason) => {
@@ -275,8 +287,8 @@ fn request_round(
         mut payload,
         record,
     } = stage_request(
-        round.arena,
-        (&owner, route, thread, needs_entries),
+        DraftSource::Arena(round.arena, thread),
+        (&owner, route, needs_entries),
         (input, &request, &copy),
     )?;
     let Some(prefix) = payload.as_mut_slice().first_chunk_mut::<2>() else {
@@ -356,10 +368,15 @@ struct RequestDraft {
     record: Active,
 }
 
+enum DraftSource<'a> {
+    Arena(&'a ObjectArena, ObjectId),
+    Mapped(ThreadPlace),
+}
+
 #[inline(never)]
 fn stage_request(
-    arena: &ObjectArena,
-    (owner, route, thread, needs_entries): (&PairOwner, Route, ObjectId, bool),
+    source: DraftSource<'_>,
+    (owner, route, needs_entries): (&PairOwner, Route, bool),
     (input, request, copy): (&Input<'_>, &CheckedBuffer<'_, Read>, &CopySpace<'_>),
 ) -> Result<RequestDraft, AxiomError> {
     let table = if needs_entries {
@@ -369,26 +386,41 @@ fn stage_request(
     };
     let mut reply_usage = Payload::usage(input.reply.bytes.len())?;
     reply_usage.records = Active::BYTES;
-    let [entry_charge, request_charge, reply_charge] = IpcCharge::reserve([
-        (IpcPayer::of(arena, route.sender), table),
-        (
-            IpcPayer::of(arena, route.peer),
-            Payload::usage(request.len())?,
+    let (growth, [sender, peer, caller]) = match source {
+        DraftSource::Arena(arena, thread) => (
+            Growth::Allowed,
+            [
+                IpcPayer::of(arena, route.sender),
+                IpcPayer::of(arena, route.peer),
+                IpcPayer::of(arena, thread),
+            ],
         ),
-        (IpcPayer::of(arena, thread), reply_usage),
+        DraftSource::Mapped(_) => (Growth::MappedOnly, [IpcPayer; 3]),
+    };
+    let [entry_charge, request_charge, reply_charge] = IpcCharge::reserve([
+        (sender, table),
+        (peer, Payload::usage(request.len())?),
+        (caller, reply_usage),
     ])?;
     let entries = if needs_entries {
-        Some(Entries::allocate(entry_charge)?)
+        Some(Entries::allocate(entry_charge, growth)?)
     } else {
         None
     };
-    let mut payload = Payload::allocate_reserved(request.len(), request_charge)?;
+    let mut payload = Payload::allocate_charged(request.len(), (request_charge, growth))?;
     request.read_part_in(copy, (0, payload.as_mut_slice()));
     let Some(original) = payload.as_slice().first_chunk::<2>().copied() else {
         panic!("validated call request lacks its ID");
     };
-    let place = crate::process::thread_ref(arena, thread)?.place;
-    let record = allocate_reply(owner, input, (route, original, (place, reply_charge)))?;
+    let place = match source {
+        DraftSource::Arena(arena, thread) => crate::process::thread_ref(arena, thread)?.place,
+        DraftSource::Mapped(place) => place,
+    };
+    let record = allocate_reply(
+        owner,
+        input,
+        (route, original, (place, reply_charge, growth)),
+    )?;
     Ok(RequestDraft {
         entries,
         payload,
@@ -400,12 +432,12 @@ fn stage_request(
 fn allocate_reply(
     endpoint: &PairOwner,
     input: &Input<'_>,
-    (route, original, (place, charge)): (Route, [u8; 2], (ThreadPlace, IpcCharge)),
+    (route, original, (place, charge, growth)): (Route, [u8; 2], (ThreadPlace, IpcCharge, Growth)),
 ) -> Result<Active, AxiomError> {
-    let payload = Payload::allocate_buffer(input.reply.bytes.len(), &charge)?;
+    let payload = Payload::allocate_buffer(input.reply.bytes.len(), (&charge, growth))?;
     Active::allocate(
         endpoint,
-        charge,
+        (charge, growth),
         (
             input.handle,
             place,
@@ -426,23 +458,34 @@ fn allocate_reply(
 
 /// On a refusal the same committed call continues globally until it ends.
 #[inline(never)]
-fn continue_local(caller: ObjectId, thread: ObjectId, output: &Outputs) -> Result<(), Fallback> {
+fn continue_local(
+    caller: ObjectId,
+    thread: ObjectId,
+    (output, first_park): (&Outputs, Option<Block>),
+) -> Result<(), Fallback> {
     if output.capacity != 0 {
         return Err(Fallback::Handles);
     }
-    let mut linked = false;
+    let mut linked = first_park.is_some();
+    if let Some(block) = first_park {
+        park_local(block);
+    }
     while let Some(block) = continue_round((caller, thread), output, &mut linked)? {
-        #[cfg(feature = "test-smp-ipc")]
-        local::counts::record(&local::counts::PARKS, Ok(()));
-        #[cfg(feature = "user-page-hooks")]
-        crate::tests::hooks::after_round();
-        scheduler::park(block);
+        park_local(block);
     }
     #[cfg(feature = "test-smp-ipc")]
     local::counts::record(&local::counts::DELIVERIES, Ok(()));
     #[cfg(feature = "user-page-hooks")]
     crate::tests::hooks::after_round();
     Ok(())
+}
+
+fn park_local(block: Block) {
+    #[cfg(feature = "test-smp-ipc")]
+    local::counts::record(&local::counts::PARKS, Ok(()));
+    #[cfg(feature = "user-page-hooks")]
+    crate::tests::hooks::after_round();
+    scheduler::park(block);
 }
 
 #[inline(never)]
