@@ -72,6 +72,7 @@ fn jobs(c: &mut Checks) {
 fn without_join(c: &mut Checks) {
     let done = || Ok(String::from("ok"));
     let mut program = JobProgram::start(PROGRAM, b"");
+    let stacks = kernel_stacks_in_use();
     program.refuse_handle_growth();
     for (name, job) in [
         (
@@ -85,7 +86,7 @@ fn without_join(c: &mut Checks) {
     }
 
     // Detached threads give their stacks back a moment after they stop.
-    while kernel_stacks_in_use() > 1 {
+    while kernel_stacks_in_use() > stacks {
         scheduler::kernel_yield();
     }
     let taken = TakenStacks::all_but(SIBLINGS);
