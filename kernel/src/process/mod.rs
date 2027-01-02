@@ -803,7 +803,7 @@ fn publish_created(
         if let Some(reader) = registration.moved_reader {
             registration
                 .source_handles
-                .close(reader)
+                .close(registration.arena, reader)
                 .unwrap_or_else(|_| panic!("the staged reader cannot change in this hold"));
         }
         // The process owns them now. Nothing after this can fail.

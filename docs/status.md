@@ -1,5 +1,28 @@
 # Axiom status
 
+## M44 object locks, step 6g part 1. Prepared call references
+
+Complete. Process caches four counted endpoint references for native calls.
+Close and move discard idle spares before rights loss. An evicted loan follows
+the call through cleanup. ADR 0071 and X2 record the lifetime rules.
+`objects/handles` and `syscall/message_call` manage loans. `ipc/calls` exposes
+the cleanup handle, and `syscall/user_memory` identifies a running claim.
+`objects/{mod,jobs,reaper}` handles removal and recount. `process/mod` and
+the direct fixture moves pass the arena to close. `tests/msg_call` and
+`tools/test-serial.sh` test and count the new checks.
+
+With `AXIOM_NET_PORT=50331 CARGO_INCREMENTAL=0`, `/bin/bash tools/test-serial.sh`
+and `/bin/bash tools/test-serial.sh --release` each passed 22 cases in 34 boots
+with `smp-ipc msg msg-negative msg-call ipc smp smp-holds stop threads waitset
+limits jobs-root services udev-set timers fault-wait linux-applets smp-stress
+delegate-spawn exceptions delegate-end udev-restart`. Debug used default debug
+info. `/bin/bash tools/ci.sh checks` passed. The three reference mutations were
+caught by `msg-call`. Debug `msg-call` had at least 1,688 bytes of stack free.
+
+The matched one-vCPU release TCG echo fell from 15,240 to 15,027 guest
+instructions and from four to three `OBJECTS` holds. The local call start
+in part 2 is unstarted.
+
 ## M44 object locks, step 6f. Local native object waits
 
 Complete. A cached, unwatched native end checks readiness and registers

@@ -10,7 +10,7 @@ use abi::channel::{CallRequest, FOREVER, MessageInfo, QUEUE_MESSAGES, ReceivedHa
 use abi::process::{Name, ProcessCreated, ProcessRequest};
 use abi::{AxiomError, Handle, syscall, user, version};
 use alloc::vec::Vec;
-use object_arena::ObjectId;
+use object_arena::{ArenaError, ObjectId};
 
 use crate::arch::paging::PageChange;
 use crate::ipc::{self, calls};
@@ -44,6 +44,8 @@ pub(super) fn run() {
     let mut c = Checks::new("msg-call");
     let baseline = (resources(), ipc::payload_bytes());
     cache_bindings();
+    prepared_references(&mut c);
+    idle_reference_on_end(&mut c);
     quota_three_payer_call_atomic(&mut c);
     validations(&mut c);
     request_precedence(&mut c);
@@ -104,6 +106,106 @@ fn fixture() -> (Proxy, Handle, Proxy, Handle) {
     let (mut b, _) = current(&[]);
     let (left, right) = connect(&mut a, &mut b);
     (a, left, b, right)
+}
+
+fn endpoint_id(p: &Proxy, handle: Handle) -> ObjectId {
+    let pid = process_id(p);
+    objects::with_objects(|arena, _| {
+        process::with_handles(arena, pid, |_, handles| handles.resolve(handle))
+            .expect("live handle")
+            .2
+    })
+}
+
+fn references(end: ObjectId) -> Result<u32, ArenaError> {
+    objects::with_objects(|arena, _| arena.references(end))
+}
+
+fn prepared_references(c: &mut Checks) {
+    let (mut a, first, mut b, peer) = fixture();
+    let end = endpoint_id(&a, first);
+    let (other, other_peer) = (0..4)
+        .map(|_| connect(&mut a, &mut b))
+        .find(|(other, _)| other.index() % 4 == first.index() % 4)
+        .expect("colliding prepared-reference slot");
+    let other_end = endpoint_id(&a, other);
+    let mut sibling = a.sibling();
+
+    post(&mut a, first, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let old = request(&mut b, peer);
+    let input = args(&mut a, other, (shape(), FOREVER));
+    sibling.post(syscall::CHANNEL_CALL, input);
+    until("the sibling's request is queued", || {
+        matches!(
+            scheduler::state(sibling.slot),
+            ThreadState::Blocked(Block::Message { .. })
+        )
+    });
+    c.check("eviction keeps a borrowed reference with its active call")
+        .equals(references(end), Ok(2));
+    let wire = request(&mut b, other_peer);
+    send(&mut b, other_peer, &wire, &[]).expect("reply to the sibling");
+    assert_eq!(sibling.finish(), Ok(0));
+    c.check("a matched cleanup leaves one counted spare")
+        .equals(references(other_end), Ok(2));
+
+    let input = args(&mut a, first, (shape(), FOREVER));
+    sibling.post(syscall::CHANNEL_CALL, input);
+    until("the reinserted binding has an active call", || {
+        matches!(
+            scheduler::state(sibling.slot),
+            ThreadState::Blocked(Block::Message { .. })
+        )
+    });
+    let new = request(&mut b, peer);
+    c.check("evicting an idle spare leaves the original handle reference")
+        .equals(references(other_end), Ok(1));
+    send(&mut b, peer, &old, &[]).expect("reply to the evicted borrower");
+    assert_eq!(complete(&mut a), Ok(0));
+    c.check("an evicted borrower gives back its own reference after reinsertion")
+        .equals(references(end), Ok(2));
+    send(&mut b, peer, &new, &[]).expect("reply to the new borrower");
+    assert_eq!(sibling.finish(), Ok(0));
+    c.check("the new borrower keeps a spare for the matching handle")
+        .equals(references(end), Ok(2));
+
+    assert_recount(PrivateBacking::default());
+    let (transit, inbox) = pair(&mut a, 1, 1);
+    send(&mut a, transit, b"", &[moving(first, ALL)]).expect("move a prepared endpoint");
+    let (_, received, _) = receive(&mut a, inbox, 0, 1).expect("receive moved endpoint");
+    let rebound = handle(received[0].handle);
+    assert_eq!(first.index(), rebound.index());
+    c.check("a move sends the table reference and drops the idle spare")
+        .equals((endpoint_id(&a, rebound), references(end)), (end, Ok(1)));
+    post(&mut a, rebound, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let wire = request(&mut b, peer);
+    send(&mut b, peer, &wire, &[]).expect("reply to the new generation");
+    assert_eq!(complete(&mut a), Ok(0));
+    a.close(rebound).expect("close the prepared handle");
+    c.check("close retires a prepared end before returning")
+        .equals(
+            (references(end), send(&mut b, peer, b"x", &[])),
+            (Err(ArenaError::Stale), Err(AxiomError::PeerClosed)),
+        );
+}
+
+fn idle_reference_on_end(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    let end = endpoint_id(&a, left);
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let wire = request(&mut b, right);
+    send(&mut b, right, &wire, &[]).expect("reply before process end");
+    assert_eq!(complete(&mut a), Ok(0));
+    assert_eq!(references(end), Ok(2));
+    drop(a);
+    c.check("process end drops the spare as it withdraws the handle's rights")
+        .equals(
+            (references(end), send(&mut b, right, b"x", &[])),
+            (Err(ArenaError::Stale), Err(AxiomError::PeerClosed)),
+        );
 }
 
 fn cache_bindings() {
@@ -1554,7 +1656,7 @@ fn caller_still_reads(c: &mut Checks) {
             let peer = endpoint.peer();
             let owner = endpoint.pair_owner().expect("native end");
             let mut pair = owner.lock();
-            state.handles.close(left)?;
+            state.handles.close(arena, left)?;
             let source = state.handles.insert(
                 handle_table::Access::new(abi::ObjectKind::Channel, READ),
                 end,

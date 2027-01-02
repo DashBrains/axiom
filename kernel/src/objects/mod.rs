@@ -437,6 +437,10 @@ pub(crate) struct HandleRef {
 }
 
 impl HandleRef {
+    pub(crate) const fn id(self) -> ObjectId {
+        self.id
+    }
+
     pub(crate) const fn new(id: ObjectId, rights: Rights) -> Self {
         Self {
             id,
@@ -1154,7 +1158,7 @@ pub(crate) fn delegate_resolved(
 /// later step fails. The handle cannot be stale, so a failure here breaks
 /// the table's invariants and is only reported.
 pub(crate) fn undo_insert(handles: &mut ProcessHandles, handle: Handle) {
-    if let Err(error) = handles.close(handle) {
+    if let Err(error) = handles.close_unpublished(handle) {
         console::log(format_args!(
             "objects: undoing a handle insert failed: {error:?}\n"
         ));
@@ -1219,7 +1223,7 @@ pub(crate) fn take_handle(
     let mut pair = channel.as_ref().map(|(owner, peer)| (owner.lock(), *peer));
     #[cfg(feature = "test-smp-ipc")]
     let ticket = pair.as_ref().map(|(pair, _)| pair.ticket());
-    handles.close(handle)?;
+    handles.close(arena, handle)?;
     if let Some((_, local)) = owner
         && kind == ObjectKind::Channel
         && rights.contains(Rights::READ)

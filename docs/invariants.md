@@ -2081,6 +2081,12 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   - A queued message owns one arena reference per handle. Receive moves
     those references into the receiver's table. Destroying a legacy end or
     losing a new end's reader releases its queued handles.
+  - A native call can borrow one counted arena reference from its exact
+    live handle and endpoint binding under Process. Close, move and
+    teardown discard idle spares before publishing rights loss. A removed
+    or evicted loan stays with its call until the record and Pair owner
+    are gone. Cleanup returns it only to the matching borrower entry,
+    or releases it through the arena.
   - The queue of a new end belongs to its one handle with `READ` (ADR 0046). Only the
     release of that handle detaches it under Pair. During teardown,
     `ipc::finish_loss` detaches it after withdrawal. That the end has no

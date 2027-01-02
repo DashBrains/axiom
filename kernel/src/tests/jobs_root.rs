@@ -333,7 +333,7 @@ fn detached_native_queues(checks: &mut Checks, baseline: Totals) {
                 .insert(Access::new(ObjectKind::Channel, Rights::WRITE), parent)
                 .expect("a writer beside the reader");
             handles
-                .close(child)
+                .close(arena, child)
                 .expect("move the child reader into the message");
 
             let [older, nested] = [(); 2].map(|()| {
@@ -593,7 +593,7 @@ fn pair_lifetime(checks: &mut Checks, baseline: Totals) {
                     .expect("live end")
                     .backing_bytes();
             handles
-                .close(dead)
+                .close(arena, dead)
                 .expect("drop table slot without withdrawing rights");
             (dead_id, live, live_id, pair_bytes)
         });
@@ -817,7 +817,9 @@ fn shared_pages(checks: &mut Checks, baseline: Totals) {
     );
 
     with_objects(|arena, kernel| {
-        kernel.close(handle).expect("move the original handle");
+        kernel
+            .close(arena, handle)
+            .expect("move the original handle");
         process::with_handles(arena, creator_id, |_, handles| {
             handles.insert(Access::new(ObjectKind::MemoryRegion, rights), object)
         })

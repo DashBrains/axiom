@@ -465,6 +465,7 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
                 Object::Process(process) => {
                     let [record] = process.as_ref();
                     let state = record.lock_handles();
+                    state.handles.recount_prepared(arena);
                     for call in state.local.active_calls() {
                         let (records, payload) = call.usage();
                         ipc.records += records;

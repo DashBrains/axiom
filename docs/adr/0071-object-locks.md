@@ -118,7 +118,17 @@ The process owns the stable, charged allocation and the member's
 reserved reply slots. A live ID lends the record and its generational
 caller place under Pair. The call retains the caller's end. Cleanup
 withdraws the use of the ID under Pair, detaches the owner under
-Process, and frees the record before releasing the logical reference.
+Process, and frees the record before returning the logical reference.
+Process stores four directly indexed prepared-reference entries beside
+the handle table. A committed global start checks the exact handle and
+endpoint generations and lends one counted arena reference to one
+caller. A collision or a busy entry still permits a fresh global retain.
+An idle reference carries no rights. Close and move discard it before
+withdrawing rights, and process end discards idle entries before its
+rights walk. An evicted or removed loan stays with its call through
+cleanup. Cleanup returns the spare under Process only when the original
+entry still names the borrower. Otherwise it uses the ordinary arena
+release after dropping local guards.
 Retiring an end detaches its ID table under Pair and returns the table's
 charge after freeing it.
 

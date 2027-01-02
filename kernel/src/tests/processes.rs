@@ -115,7 +115,7 @@ pub(super) fn link(first: Handle, second: Handle) -> Link {
         let ends = ipc::open_pair(arena, kernel, Some(limits)).expect("a channel");
         let mut give = |process, end| {
             let (kind, rights, object) = kernel.resolve(end).expect("its end");
-            kernel.close(end).expect("its handle");
+            kernel.close(arena, end).expect("its handle");
             let (_, _, process) = kernel.resolve(process).expect("a process");
             // The reference and the rights go with the handle.
             let given = process::with_handles(arena, process, |_, handles| {
