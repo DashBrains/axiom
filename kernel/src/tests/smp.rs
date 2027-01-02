@@ -2,7 +2,7 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use abi::version::{self, Version};
 use abi::{AxiomError, syscall, user};
@@ -446,6 +446,98 @@ fn claim_generation_survives_migration(checks: &mut Checks) {
     checks.pass("claim_generation_survives_migration");
 }
 
+static WATCH_STACK_CONFIRM: AtomicBool = AtomicBool::new(false);
+static STACK_CONFIRMS: AtomicUsize = AtomicUsize::new(0);
+static STACK_ASKED: AtomicU64 = AtomicU64::new(0);
+static STACK_ANSWERED: AtomicU64 = AtomicU64::new(0);
+static STACK_HOLD_REMAINING: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn stack_confirm_requested(peer: CpuIndex) {
+    if WATCH_STACK_CONFIRM.load(Ordering::Acquire) {
+        STACK_ASKED.fetch_or(1_u64 << peer.get(), Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn stack_confirm_asked(_cpu: CpuIndex) {
+    if WATCH_STACK_CONFIRM.load(Ordering::Acquire) {
+        STACK_CONFIRMS.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn stack_confirm_held(cpu: CpuIndex) -> bool {
+    if WATCH_STACK_CONFIRM.load(Ordering::Acquire) && cpu.get() == 2 {
+        return STACK_HOLD_REMAINING
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+    }
+    false
+}
+
+pub(crate) fn stack_confirm_answered(cpu: CpuIndex) {
+    if WATCH_STACK_CONFIRM.load(Ordering::Acquire) {
+        STACK_ANSWERED.fetch_or(1_u64 << cpu.get(), Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn before_stack_frames_freed() {
+    if WATCH_STACK_CONFIRM.load(Ordering::Acquire) {
+        const PEERS: u64 = 0b1110;
+        assert_eq!(
+            STACK_ASKED.swap(0, Ordering::AcqRel) & PEERS,
+            PEERS,
+            "every peer CPU must be asked before freeing stack frames"
+        );
+        assert_eq!(
+            STACK_ANSWERED.swap(0, Ordering::AcqRel) & PEERS,
+            PEERS,
+            "every peer CPU must confirm before freeing stack frames"
+        );
+    }
+}
+
+fn thread_stack_reclaim_after_claim(checks: &mut Checks) {
+    use crate::process::usermode;
+
+    STACK_CONFIRMS.store(0, Ordering::Release);
+    WATCH_STACK_CONFIRM.store(true, Ordering::Release);
+    for _ in 0..16 {
+        let mut ctx = UserContext::new().expect("cached process");
+        ctx.start(Program::Spin, [1, 0, 0, 0]).expect("start");
+        assert_eq!(ctx.wait(), Ok(UserReturn::Exited(0)));
+    }
+    assert_eq!(STACK_CONFIRMS.load(Ordering::Acquire), 0);
+
+    let burst: alloc::vec::Vec<Held> = (0..12)
+        .map(|i| Held::start((i < 3).then(|| cpu(1 + i)), i as u64, Run::Spin))
+        .collect();
+    for item in burst.iter().take(3) {
+        let place = item.context.place().expect("live place");
+        spin_until(|| scheduler::claimed_on_place(place).is_some() && item.word(ROUNDS) > 0);
+    }
+    STACK_ASKED.store(0, Ordering::Release);
+    STACK_ANSWERED.store(0, Ordering::Release);
+    STACK_HOLD_REMAINING.store(2, Ordering::Release);
+    for item in &burst {
+        item.release();
+    }
+    for item in &burst {
+        assert_eq!(item.context.wait(), Ok(UserReturn::Exited(0)));
+    }
+    drop(burst);
+    while usermode::has_pending_reclaim() {
+        objects::reaper::run();
+    }
+    assert!(STACK_CONFIRMS.load(Ordering::Acquire) >= 1);
+    assert_eq!(STACK_HOLD_REMAINING.load(Ordering::Acquire), 0);
+    assert_eq!(usermode::cached_stack_count(), usermode::CACHE_LIMIT);
+    assert_eq!(usermode::drain_stack_cache(), usermode::CACHE_LIMIT);
+    assert_eq!(usermode::cached_stack_count(), 0);
+    WATCH_STACK_CONFIRM.store(false, Ordering::Release);
+    checks.pass("thread_stack_reclaim_after_claim");
+}
+
 pub(super) fn run() {
     warm_up();
     let baseline = resources();
@@ -460,6 +552,7 @@ pub(super) fn run() {
     });
     remote_end(&mut checks);
     caller_identity(&mut checks);
+    thread_stack_reclaim_after_claim(&mut checks);
     checks
         .check("process resources return")
         .equals(resources(), baseline);

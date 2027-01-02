@@ -283,11 +283,6 @@ impl<T: Copy> Staged<T> {
     pub(crate) fn abandon(self) {
         self.reserved.abandon();
     }
-
-    /// Cancels after the caller frees the backing named by this copyable value.
-    pub(crate) fn cancel_in(self, arena: &mut ObjectArena) {
-        arena.job.cancel(self.reserved);
-    }
 }
 
 pub(crate) fn finish_charge(charge: Charge, refused_bytes: usize) {
@@ -450,7 +445,18 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             Usage::memory(scheduler_vacant),
             "the scheduler bucket differs from installed, unowned slots",
         );
-        let mut committed = Usage::memory(kernel.backing_bytes() + vacant + scheduler_vacant);
+        let retained_stacks = usermode::retained_stack_count();
+        let stack_cache = retained_stacks * usermode::KERNEL_STACK_BYTES;
+        assert_eq!(
+            arena
+                .stack_cache
+                .as_ref()
+                .map_or(Usage::memory(0), Charge::usage),
+            Usage::memory(stack_cache),
+            "the stack cache bucket differs from retained kernel stacks",
+        );
+        let mut committed =
+            Usage::memory(kernel.backing_bytes() + vacant + scheduler_vacant + stack_cache);
         let mut ipc = IpcUsage {
             payload: private
                 .detached_payload
@@ -565,6 +571,12 @@ pub(crate) fn assert_recount(private: PrivateBacking<'_>) -> Totals {
             usermode::kernel_stacks_in_use(),
             stacks,
             "recount missed a claimed stack"
+        );
+        assert_eq!(
+            memory::kernel_stack_pages(),
+            (usermode::IDLE_STACK_SLOTS + stacks as usize + retained_stacks)
+                * (usermode::KERNEL_STACK_BYTES / memory::frame::FRAME_BYTES),
+            "mapped kernel stack pages differ from idle, live, and retained stacks"
         );
         assert_eq!(
             scheduler::allocated_slots(),

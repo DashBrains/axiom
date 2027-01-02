@@ -84,7 +84,11 @@ cited below.
 - **P3 — Kernel mappings are add-only, and no mapping is ever replaced.**
   `map_data_page` and `map_user_range` fail with `MapError::AlreadyMapped`
   instead of overwriting, so no live page changes its backing frame. Kernel
-  mappings are kernel-only, writable, and no-execute, and are never removed.
+  mappings are kernel-only, writable, and no-execute. Permanent kernel regions
+  (heap extents, idle stacks, MMIO, DMA) are never removed; user-thread kernel
+  stack leaves are unmapped in batches after the thread's leaving claim drops,
+  followed by `confirm_all` across all online CPUs before frames return to the
+  allocator (parent tables stay installed per P6).
   User mappings live only in address spaces. They are removed by an unmap (G4)
   or with their address space (U9), and those of registers also by a withdrawal (D12).
   A protect changes only what ring 3 may do
@@ -109,10 +113,13 @@ cited below.
   parent tables out to the cap. `MEMORY` stages 64 frames before publishing
   any leaf of a new 256 KiB extent. Every installed extent stays mapped and
   frees make its blocks reusable. [ADR 0069](adr/0069-kernel-heap-backing.md)
-  gives the cap and reserve. Entry 510 also holds the ring-0 stack pool: 32
-  stacks of 4 pages (512 KiB), each with an unmapped guard page. Seven more 4-page idle
-  stacks follow, also with guards. `usermode::init` maps all the stacks before the kernel
-  half freezes. User-thread slots can be reused, and idle stacks belong to their CPUs.
+  gives the cap and reserve. Entry 510 also holds the ring-0 stack region: seven
+  permanent 4-page secondary idle stacks with guard pages, followed by 1,024
+  virtual user-thread stack slots (capped at 32 live user threads for now).
+  User-thread stacks are mapped on demand (4 pages plus guard), kept warm in an
+  8-stack cache, and reclaimed in batches of 8 with `confirm_all` (with lock-free
+  drain on low memory). `usermode::init` maps the idle stacks, prepares the
+  initial leaf table, and warms one cached stack before the kernel half freezes.
   Since M13, entry
   510 also holds the MMIO window (2 GiB in, 64 MiB; D1) and the DMA window
   (3 GiB in, 1 MiB; D2). Both only grow, and are never unmapped.

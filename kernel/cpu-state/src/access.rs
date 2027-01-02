@@ -127,15 +127,38 @@ impl Confirmations {
     /// # Panics
     ///
     /// If the root is 0 or every ticket has been used.
-    pub fn ask(&self, changed: RootOn, mut nudge: impl FnMut(CpuIndex)) -> Request {
+    pub fn ask(&self, changed: RootOn, nudge: impl FnMut(CpuIndex)) -> Request {
         let RootOn { cpu: own, root } = changed;
         assert_root(root);
+        self.ask_where((own, |access: &Access| access.can_use(root)), nudge)
+    }
+
+    /// Asks every other online CPU (one that has published any root) to drop
+    /// its translations after a kernel-half mapping is cleared.
+    ///
+    /// # Panics
+    ///
+    /// If every ticket has been used.
+    pub fn ask_all(&self, own: CpuIndex, nudge: impl FnMut(CpuIndex)) -> Request {
+        self.ask_where(
+            (own, |access: &Access| {
+                read(&access.loading) != NO_ROOT || read(&access.has) != NO_ROOT
+            }),
+            nudge,
+        )
+    }
+
+    fn ask_where(
+        &self,
+        (own, matches): (CpuIndex, impl Fn(&Access) -> bool),
+        mut nudge: impl FnMut(CpuIndex),
+    ) -> Request {
         // Pair with the loader's fence. Either this scan sees its root,
         // or the load of that root sees the entries published by the caller.
         fence(Ordering::SeqCst);
         let mut cpus = 0;
         for cpu in CpuIndex::all().filter(|&cpu| cpu != own) {
-            if self.cpus.get(cpu).can_use(root) {
+            if matches(self.cpus.get(cpu)) {
                 cpus |= cpu.bit();
             }
         }

@@ -1,5 +1,35 @@
 # Axiom status
 
+## M45 step 10b, piece 1. Dynamic kernel stacks, cache, and batched reclaim
+
+Complete. User-thread kernel stacks are mapped on demand (four pages plus guard)
+from 1,024 virtual slots above the seven permanent idle stacks, while the
+program-visible live cap stays 32 until later pieces widen IPC counters. Up to
+eight freed stacks stay mapped in a warm cache; excess stacks wait in a static
+pending queue and are reclaimed by the reaper in batches of up to eight using
+`confirm_all` (`Confirmations::ask_all`) across all online CPUs before frames
+return to the allocator. Stack charges move into the kernel's `stack_cache`
+bucket at reap time after checking no leaving CPU claim holds, and low-memory
+paths (`Partial::reserve_resources`, `syscall::memory::create`,
+`syscall::threads::create`) drain the cache with no locks held and interrupts
+on. `process::stack_room` widens its armed user bitmap to 1,024 slots. No new
+dependency is added.
+
+- Changed: `kernel/cpu-state/src/access.rs`, `kernel/src/arch/x86_64/paging{,/roots}.rs`,
+  `kernel/src/memory/mod.rs`, `kernel/src/objects/{mod,jobs,reaper}.rs`,
+  `kernel/src/process/{mod,stack_room,usermode}.rs`, `kernel/src/scheduler/mod.rs`,
+  `kernel/src/syscall/{memory,threads}.rs`, `kernel/src/tests/{mod,hooks,jobs_root,smp}.rs`,
+  `tools/test-serial.sh`, `docs/adr/{0062-several-cpus,0067-root-job-accounting}.md`,
+  `docs/{invariants,status}.md`.
+- One-vCPU release `-icount` vs base `8f5ffd22`: thread start+end 53,976 cached
+  (+0.35% vs 53,787), 55,246 cold (+2.71%); echo 14,870 (+0.02% vs 14,867);
+  futex switch 7,016 (+0.04% vs 7,013); 8-stack batch `MEMORY` holds 3,296
+  (unmap) and 4,729 (free).
+- Verification: `tools/ci.sh checks` passed; 22 briefed cases passed in default
+  debug and `--release` (port 50471, `CARGO_INCREMENTAL=0`); all three
+  deliberate mistakes failed deterministically and were reverted.
+- Next: M45 step 10b, piece 2 (watcher cap) not started.
+
 ## M44 object locks, step 6g part 1. Prepared call references
 
 Complete. Process caches four counted endpoint references for native calls.

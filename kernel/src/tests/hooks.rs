@@ -804,7 +804,9 @@ pub(super) fn resources() -> (super::Counts, usize) {
 pub(super) fn resources_and_job() -> (super::Counts, usize, job_accounting::Totals) {
     let (counts, heap) = resources();
     let mut totals = objects::jobs::assert_recount(objects::jobs::PrivateBacking::default());
-    let retained = crate::memory::root_registry_bytes() + scheduler::slab_backing_bytes();
+    let retained = crate::memory::root_registry_bytes()
+        + scheduler::slab_backing_bytes()
+        + process::usermode::cached_stack_count() * process::usermode::KERNEL_STACK_BYTES;
     totals.committed.memory = totals
         .committed
         .memory

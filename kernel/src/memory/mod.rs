@@ -17,9 +17,9 @@ use core::ops::Range;
 #[cfg(feature = "user-page-hooks")]
 use crate::arch::paging::PageChange;
 use crate::arch::paging::{
-    FAST_PLAN_SLOTS, FAST_TABLES_IN_A_HOLD, KernelPage, KernelPageTable, MapError,
-    PLAN_SLOTS_IN_A_HOLD, PlanProgress, Reclaimed, Teardown, UserAlias, UserMapping, UserPage,
-    UserRange, UserSource, UserWalk,
+    FAST_PLAN_SLOTS, FAST_TABLES_IN_A_HOLD, KernelPageTable, MapError, PLAN_SLOTS_IN_A_HOLD,
+    PlanProgress, Reclaimed, Teardown, UserAlias, UserMapping, UserPage, UserRange, UserSource,
+    UserWalk,
 };
 #[cfg(feature = "qemu-test")]
 use crate::arch::paging::{UserAccess, UserAddress, UserLeaf};
@@ -414,6 +414,7 @@ struct Memory {
     /// table) may be activated.
     spaces: SpaceRegistry,
     user_pages: u64,
+    kernel_stack_pages: usize,
     mmio_pages: u64,
     dma_pages: u64,
 }
@@ -488,6 +489,7 @@ pub(crate) fn init(data: &BootData) -> Result<(), MemoryError> {
         heap,
         spaces,
         user_pages: 0,
+        kernel_stack_pages: 0,
         mmio_pages: 0,
         dma_pages: 0,
     });
@@ -753,22 +755,88 @@ pub(crate) fn user_window_unmapped() -> Result<bool, MemoryError> {
 /// Maps `pages` fresh kernel data pages starting one page above `base`,
 /// leaving the page at `base` unmapped as a guard, and returns the stack top.
 ///
-/// A failure part-way leaves the pages mapped so far in place: kernel
-/// mappings are never removed (P3). The frame being mapped when it fails
-/// goes back to the allocator.
+/// Acquires all frames and leaf tables before installing any PTE, rolling back
+/// cleanly on failure so no partial mapping or frame leaks.
 pub(crate) fn map_kernel_stack(base: u64, pages: u64) -> Result<u64, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
+    let count = to_usize(pages);
+    let mut staged: [Option<Frame>; 4] = [None, None, None, None];
+    assert!(count <= staged.len(), "kernel stack exceeds four pages");
 
-    for page in 1..=pages {
-        let frame = memory.frames.allocate().ok_or(MemoryError::OutOfFrames)?;
-        let virt = base + page * FRAME_SIZE;
-        memory
-            .page_table
-            .map_data_page(KernelPage { virt, frame }, &mut memory.frames)?;
+    let prepare = (|| {
+        for page in 1..=pages {
+            memory
+                .page_table
+                .prepare_kernel_data(base + page * FRAME_SIZE, &mut memory.frames)?;
+        }
+        for slot in staged.iter_mut().take(count) {
+            *slot = Some(memory.frames.allocate().ok_or(MemoryError::OutOfFrames)?);
+        }
+        Ok(())
+    })();
+    if let Err(error) = prepare {
+        for frame in staged.into_iter().flatten() {
+            assert_eq!(memory.frames.free(frame), Ok(()));
+        }
+        return Err(error);
     }
 
+    memory
+        .page_table
+        .install_kernel_data(base + FRAME_SIZE, staged.into_iter().flatten());
+    memory.kernel_stack_pages += count;
     Ok(base + (pages + 1) * FRAME_SIZE)
+}
+
+/// Prepares kernel page tables for `virt` (used at boot for the initial stack window).
+pub(crate) fn prepare_kernel_stack_table(virt: u64) -> Result<(), MemoryError> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
+    memory
+        .page_table
+        .prepare_kernel_data(virt, &mut memory.frames)?;
+    Ok(())
+}
+
+/// Clears leaf PTEs for a batch of kernel stacks under `MEMORY`; caller must run
+/// `confirm_all` before [`free_kernel_stack_frames`].
+pub(crate) fn unmap_kernel_stack_batch(
+    bases: &[u64],
+    pages: u64,
+    out: &mut [Option<Frame>],
+) -> usize {
+    let mut memory = MEMORY.lock();
+    let memory = memory
+        .as_mut()
+        .unwrap_or_else(|| panic!("unmap_kernel_stack_batch requires initialized memory"));
+    let mut total = 0;
+    for &base in bases {
+        let rest = out
+            .get_mut(total..)
+            .unwrap_or_else(|| panic!("stack reclaim frame buffer too small"));
+        total += memory
+            .page_table
+            .unmap_kernel_data((base + FRAME_SIZE, pages), rest);
+    }
+    memory.kernel_stack_pages -= total;
+    total
+}
+
+/// Returns unmapped kernel stack frames after `confirm_all`.
+pub(crate) fn free_kernel_stack_frames(frames: &mut [Option<Frame>]) {
+    let mut memory = MEMORY.lock();
+    let memory = memory
+        .as_mut()
+        .unwrap_or_else(|| panic!("free_kernel_stack_frames requires initialized memory"));
+    for frame in frames.iter_mut().filter_map(Option::take) {
+        assert_eq!(memory.frames.free(frame), Ok(()));
+    }
+}
+
+#[cfg(feature = "job-recount")]
+pub(crate) fn kernel_stack_pages() -> usize {
+    MEMORY.lock().as_ref().map_or(0, |m| m.kernel_stack_pages)
 }
 
 /// Current heap backing of the root registry in bytes.
@@ -957,9 +1025,6 @@ pub(crate) fn recount_frames(
     page_frames: u64,
     (draft_frames, draft_promised, pending_tables): (u64, u64, u64),
 ) -> (usize, u64) {
-    use crate::process::usermode::{KERNEL_STACK_BYTES, KERNEL_STACK_SLOTS};
-    use cpu_state::MAX_CPUS;
-
     let memory = MEMORY.lock();
     let memory = memory
         .as_ref()
@@ -1012,7 +1077,7 @@ pub(crate) fn recount_frames(
         "page objects differ from supplied frames"
     );
     let heap = memory.heap.recount(&memory.page_table);
-    let stacks = (KERNEL_STACK_SLOTS + MAX_CPUS - 1) * KERNEL_STACK_BYTES / FRAME_BYTES;
+    let stacks = memory.kernel_stack_pages;
     let startup = memory.cpu_start.as_ref().map_or(0, |frames| frames.len());
     let kernel =
         (heap + stacks + startup) as u64 + memory.page_table.kernel_tables() + memory.dma_pages;

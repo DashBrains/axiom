@@ -108,7 +108,13 @@ remove the pin and refund its pinned bytes in the same object hold.
 The memory owner reserves bytes for its promised frames and frame list
 before promising frames in the allocator. It commits the reservation at
 object insertion.
-Private program segments, stacks and start records follow this path. The
+Private program segments, stacks and start records follow this path. Kernel stacks of
+user threads are mapped on demand (4 pages each, with an unmapped guard page) and charged
+to the creating job. When a thread ends after its leaving CPU claim drops, its stack
+charge moves at once to the kernel's `stack_cache` bucket so the ended job gets its bytes
+back immediately while up to 8 stacks remain mapped for reuse and excess stacks wait for
+batched reclaim. Reclaiming or draining stacks refunds `stack_cache` after `confirm_all`
+and frame free. The
 file buffer used to read an ELF image belongs to the loader's job from its
 allocation through its last use. Boot programs read from files use the root
 job. A slice of the boot archive requires no buffer allocation.

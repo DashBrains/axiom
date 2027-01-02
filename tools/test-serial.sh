@@ -1671,8 +1671,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
             expect_lines '^Axiom: CPUs: 4 entries, 4 up, 0 skipped$' 1
-            expect_lines '^smp: .* ok$' 11
-            expect_lines '^test smp: 11 checks passed$' 1
+            expect_lines '^smp: .* ok$' 12
+            expect_lines '^test smp: 12 checks passed$' 1
             ;;
         smp-files | smp-files-2)
             local checks=32

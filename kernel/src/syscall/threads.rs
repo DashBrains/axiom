@@ -85,9 +85,22 @@ pub(super) fn create(caller: ObjectId, [target, flags, name]: [u64; 3]) -> Resul
         let handle = delegate_resolved(round.arena, (thread_with(rights), thread), round.handles);
         Ok((target, thread, handle))
     };
-    let handle = complete_then(caller, resolve, |arena, (target, thread, handle)| {
-        handle.inspect_err(|_| process::stop_created(arena, target, thread))
-    })??;
+    let mut drained = false;
+    let handle = loop {
+        match complete_then(caller, resolve, |arena, (target, thread, handle)| {
+            handle.inspect_err(|_| process::stop_created(arena, target, thread))
+        }) {
+            Ok(result) => break result?,
+            Err(CallError::Failed(AxiomError::OutOfMemory))
+                if !drained
+                    && process::usermode::has_reclaimable_stacks()
+                    && process::usermode::drain_stack_cache() != 0 =>
+            {
+                drained = true;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     Ok(u64::from(handle.to_raw()))
 }
 

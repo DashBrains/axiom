@@ -59,11 +59,21 @@ pub(crate) fn confirm_removal(root: u64, removed_on: u64) {
     confirm(root);
 }
 
+/// Drops local translations and waits for every online peer CPU to confirm
+/// after clearing kernel-half mappings. Holds no lock and requires interrupts on.
+pub(crate) fn confirm_all() {
+    flush();
+    wait_confirmation(Confirmation::start_all());
+}
+
 /// Closes local ports and waits for peers that can use the changed root.
 /// Callers have already made this CPU's translations safe. The wait holds
 /// no lock and has interrupts on.
 pub(crate) fn confirm(root: u64) {
-    let mut pending = Confirmation::start(root);
+    wait_confirmation(Confirmation::start(root));
+}
+
+fn wait_confirmation(mut pending: Confirmation) {
     while !pending.poll(console::try_write_fmt) {
         if scheduler::is_kernel_thread() {
             scheduler::work_while_waiting();
@@ -110,9 +120,32 @@ impl Confirmation {
         crate::tests::delegate_smp::asked(cpu, root);
         #[cfg(feature = "test-udev-negative")]
         crate::tests::devices::peer::asked(root);
+        Self::new(RootOn { cpu, root }, request, started)
+    }
+
+    fn start_all() -> Self {
+        synchronization::assert_no_lock("kernel access confirmation");
+        debug_assert!(
+            arch::interrupts_enabled(),
+            "kernel access confirmation with interrupts off (S2)"
+        );
+
+        let cpu = gdt::cpu_index();
+        let started = ticks(cpu);
+        let request = ROOTS.ask_all(cpu, |peer| {
+            #[cfg(feature = "test-smp")]
+            crate::tests::smp::stack_confirm_requested(peer);
+            nudge(peer);
+        });
+        #[cfg(feature = "test-smp")]
+        crate::tests::smp::stack_confirm_asked(cpu);
+        Self::new(RootOn { cpu, root: 0 }, request, started)
+    }
+
+    fn new(target: RootOn, request: Request, started: u64) -> Self {
         Self {
-            cpu,
-            root,
+            cpu: target.cpu,
+            root: target.root,
             request,
             retried: started,
             last_report: started,
@@ -219,6 +252,10 @@ pub(crate) fn answer() {
     if crate::tests::delegate_smp::answer_held(cpu) {
         return;
     }
+    #[cfg(feature = "test-smp")]
+    if crate::tests::smp::stack_confirm_held(cpu) {
+        return;
+    }
     answer_on(cpu);
 }
 
@@ -232,6 +269,8 @@ fn answer_on(cpu: CpuIndex) {
         crate::tests::devices::peer::answered(cpu);
         #[cfg(feature = "test-delegate-smp")]
         crate::tests::delegate_smp::answered(cpu);
+        #[cfg(feature = "test-smp")]
+        crate::tests::smp::stack_confirm_answered(cpu);
     });
 }
 
