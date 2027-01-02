@@ -237,7 +237,7 @@ cited below.
   | --- | --- |
   | 1 | `RUNNING` of the boot services, because `services::reap` polls the service under it |
   | 2 | `OBJECTS`, the kernel lock: the object arena, the kernel handle table, and the root job ledger |
-  | 2.1 | Process. The control holds the table, admission mark, member IDs, live slots, console input claim, and call cleanup with reply reservations in separate, charged backing. |
+  | 2.1 | Process. The control holds the table, admission mark, member IDs, console input claim, and call cleanup with reply reservations in separate, charged backing. |
   | 2.2 | Address space. Stable backing holds the root and its charge, range table, end mark, and page and word waiters. |
   | 2.3 | Native channel pair. Both ends use one lock. |
   | 2.4 | Reserved for the wait set. |
@@ -1625,15 +1625,17 @@ rules.
   has an idle stack and a current place distinct from all threads and from the
   disk turn's no-owner value, saving its idle stack pointer in its CPU block.
   `WaitList` holds the waiters of address-space pages and words, memory-object
-  words, processes, threads, fault ports, devices, interrupts, and wait sets
-  through `MAX_WAIT` prepaid per-slot `WaitLink` nodes guarded strictly by each
+  words, processes, threads, fault ports, devices, interrupts, channels, wait sets, open
+  files, and the shared disk turn through prepaid per-slot `WaitLink` nodes
+  (plus one kernel-thread link for the disk turn) guarded strictly by each
   list's owning lock (never `SCHEDULER`); a thread withdraws every link under
   its owner's lock before reusing it or stopping, destroyed objects drain their
   lists under their own locks before freeing storage, and wakes drain in fixed
   16-place batches and compare exact `ThreadPlace` generations. Word wakes and
   mapping ends walk the FIFO `WaitList` once with no slot array on the stack.
-  `ThreadSet`, one `u32`, still holds channel waiter sets until their migration
-  lands.
+  Live threads of a process are derived as generational `ThreadPlace` values
+  from `ProcessLocal::threads` (at most 16 members), and kernel stack
+  allocation uses its own 32-bit `StackMask` in `process/usermode.rs`.
   Up to 32 processes can be created, running, or ending. `process_create` and
   `spawn` charge the same count in the hold that publishes a process. Settlement
   returns the place even if a handle keeps the exit record. Freeing a root before
@@ -1798,10 +1800,15 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   may wait for the disk turn, and the holder of the disk turn polls for the
   device without giving up the CPU. File-system work takes place outside the
   kernel lock and uses only kernel memory (U7). The kernel lock serializes
-  registration and handover. Release gives the turn to the lowest numbered
-  waiter and wakes it in the same hold. A marked caller leaves the queue or
-  passes on a turn it has just received. Cleanup waits for handover even after
-  a mark (U9). A read releases its turns before waiting for an output page.
+  registration and handover. Each open file and the shared disk turn keep an
+  intrusive non-allocating FIFO `WaitList` over prepaid `WaitLink` nodes (plus
+  one static link for the boot kernel thread), identifying every owner and
+  waiter by generational `ThreadPlace`. Release pops the oldest eligible
+  waiter, skips any non-cleanup waiter already marked to stop (waking it so it
+  exits promptly), installs the next owner, and wakes it in the same hold. A
+  marked caller leaves the queue or passes on a turn it has just received.
+  Cleanup waits for handover even after a mark (U9). A read releases its turns
+  before waiting for an output page.
   FAT32 growth holds the description turn across disk handovers. The old size
   and chain stay visible until the final disk turn, which publishes the new
   size and syncs. A mark between steps runs cleanup for the detached chain

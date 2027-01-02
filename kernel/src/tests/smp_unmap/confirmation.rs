@@ -408,7 +408,7 @@ pub(crate) fn park_between_groups() {
 }
 
 pub(super) fn scheduled() {
-    use crate::scheduler::{self, Block, ThreadSet, ThreadState};
+    use crate::scheduler::{self, Block, ThreadState};
     use crate::tests::hooks::{resources, warm_up};
     use crate::tests::mem_client::Client;
     use crate::tests::proxy::start_of;
@@ -452,7 +452,7 @@ pub(super) fn scheduled() {
             && scheduler::claimed_on(reader_slot) == Some(cpu_index(1))
     });
     caller.set(cpu_index(2));
-    scheduler::wake(ThreadSet::only(slot));
+    scheduler::wake_slot(slot);
     arch::nudge(cpu_index(2));
     assert_eq!(client.proxy.finish(), Ok(0));
     observed(bit(cpu_index(1)), 1);

@@ -326,7 +326,8 @@ pub(super) fn open(
             }
             Object::File(File {
                 description,
-                turn_owner: None,
+                turn_owner: crate::scheduler::ThreadPlace::NONE,
+                turn_waiters: crate::scheduler::WaitList::EMPTY,
             })
         }
         vfs::NodeKind::Directory => Object::Directory(node),

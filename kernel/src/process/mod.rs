@@ -48,7 +48,7 @@ use crate::objects::{
     ProcessHandles, ProcessLocal, ProcessState, Thread, ThreadLife, arena_error, conditions,
     drop_reference,
 };
-use crate::scheduler::{self, NewThread, ThreadEnd, ThreadPlace, ThreadSet, WaitList};
+use crate::scheduler::{self, NewThread, ThreadEnd, ThreadPlace, WaitList};
 use loader::LoadError;
 use start::Start;
 
@@ -1061,8 +1061,9 @@ fn allocate_thread(
             fault: None,
             stack_charge: None,
             slot_charge: None,
-            first_entry: None,
+            #[cfg(feature = "qemu-test")]
             slot: place.index(),
+            first_entry: None,
             place,
             stack_slot,
             state: ThreadLife::Created,
@@ -1236,10 +1237,61 @@ pub(crate) fn stop_if_last_handle(arena: &mut ObjectArena, id: ObjectId) {
     }
 }
 
-/// The slots of the live threads of the process `id`.
-pub(crate) fn live_threads(arena: &ObjectArena, id: ObjectId) -> ThreadSet {
-    process_ref(arena, id).map_or(ThreadSet::EMPTY, |process| {
-        process.lock_handles().local.live
+/// Live generational thread places of one process (at most `PROCESS_THREADS`).
+#[derive(Clone, Copy)]
+pub(crate) struct LiveThreads {
+    places: [ThreadPlace; PROCESS_THREADS],
+    len: usize,
+}
+
+impl LiveThreads {
+    pub(crate) const EMPTY: Self = Self {
+        places: [ThreadPlace::NONE; PROCESS_THREADS],
+        len: 0,
+    };
+
+    fn from_members(arena: &ObjectArena, members: &[Option<ObjectId>; PROCESS_THREADS]) -> Self {
+        let mut live = Self::EMPTY;
+        for id in members.iter().flatten() {
+            if let Ok(thread) = thread_ref(arena, *id)
+                && thread.state == ThreadLife::Live
+                && let Some(slot) = live.places.get_mut(live.len)
+            {
+                *slot = thread.place;
+                live.len += 1;
+            }
+        }
+        live
+    }
+
+    pub(crate) fn as_slice(&self) -> &[ThreadPlace] {
+        self.places.get(..self.len).unwrap_or(&[])
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn len(&self) -> u32 {
+        u32::try_from(self.len).unwrap_or_else(|_| panic!("process threads fit u32"))
+    }
+
+    fn remove(&mut self, target: ThreadPlace) {
+        if let Some(pos) = self.as_slice().iter().position(|&place| place == target) {
+            self.len -= 1;
+            let last = self.places.get(self.len).copied();
+            if let (Some(last), Some(dst)) = (last, self.places.get_mut(pos)) {
+                *dst = last;
+            }
+        }
+    }
+}
+
+/// The generational places of the live threads of the process `id`.
+pub(crate) fn live_threads(arena: &ObjectArena, id: ObjectId) -> LiveThreads {
+    process_ref(arena, id).map_or(LiveThreads::EMPTY, |process| {
+        let members = process.lock_handles().local.threads;
+        LiveThreads::from_members(arena, &members)
     })
 }
 
@@ -1247,22 +1299,26 @@ pub(crate) fn live_threads(arena: &ObjectArena, id: ObjectId) -> ThreadSet {
 /// rights. Each of its threads may wait on that handle, so all of them check
 /// again (S6), except those that wait for a word, which needs no handle. Without a
 /// handle to read the console with, the process gives up its claim to the input.
+#[inline(never)]
 pub(crate) fn handles_changed(
     arena: &ObjectArena,
     id: ObjectId,
     (handles, local): (&ProcessHandles, &mut ProcessLocal),
 ) {
     local.update_input_claim(handles);
-    let mut to_wake = local.live;
+    let mut to_wake = LiveThreads::from_members(arena, &local.threads);
+    if to_wake.is_empty() {
+        return;
+    }
     if let Ok(Object::AddressSpace(space)) =
         address_space_id(arena, id).and_then(|space| arena.get(space).map_err(arena_error))
     {
         space
             .lock()
             .word_waiters()
-            .for_each(|place, _| to_wake.remove(place.index()));
+            .for_each(|place, _| to_wake.remove(place));
     }
-    scheduler::wake(to_wake);
+    scheduler::wake_places(to_wake.as_slice());
 }
 
 /// Immutable identity for the scheduler's runnable slot.
@@ -1343,9 +1399,8 @@ pub(crate) fn forget_thread(
     id: ObjectId,
     (thread, end): (ObjectId, ThreadEnd),
 ) {
-    let slot = thread_ref(arena, thread).ok().map(|thread| thread.slot);
     let removed =
-        process_ref(arena, id).is_ok_and(|owner| owner.lock_handles().local.forget(thread, slot));
+        process_ref(arena, id).is_ok_and(|owner| owner.lock_handles().local.forget(thread));
     if let Ok(stopped) = thread_mut(arena, thread) {
         assert!(
             stopped.reply.is_none() && stopped.word.is_none(),
@@ -1604,7 +1659,6 @@ pub(crate) fn start_thread(
 ) -> Result<(), AxiomError> {
     let &Thread {
         process,
-        slot,
         place,
         stack_slot,
         state,
@@ -1632,17 +1686,14 @@ pub(crate) fn start_thread(
     let ports = objects::ports::ranges(owner.ports);
     let control = (caller != process || own.is_none()).then(|| Arc::clone(&owner.control));
     let mut target = control.as_ref().map(|control| control.lock());
-    let local = if let Some(target) = &mut target {
+    if let Some(target) = &mut target {
         target.admit()?;
-        &mut target.local
-    } else {
-        own.unwrap_or_else(|| panic!("self start lost its process guard"))
-    };
+    }
 
     arena.retain(process).map_err(arena_error)?;
     #[cfg(feature = "test-linux-stop")]
     if is_foreign {
-        crate::tests::linux_probe::before_foreign_start(slot);
+        crate::tests::linux_probe::before_foreign_start(place.index());
     }
     #[cfg(feature = "qemu-test")]
     stack_room::arm_user_stack(stack_slot);
@@ -1664,7 +1715,6 @@ pub(crate) fn start_thread(
 
     fault_port::start(arena, objects::fault_port::thread_id(id));
     thread_mut(arena, id)?.state = ThreadLife::Live;
-    local.live.insert(slot);
     let process = process_mut(arena, process)?;
     process.state = ProcessState::Running;
     process.started = true;

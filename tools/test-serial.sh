@@ -1675,9 +1675,9 @@ check_case() {
             expect_lines '^test smp: 11 checks passed$' 1
             ;;
         smp-files | smp-files-2)
-            local checks=30
+            local checks=32
             if [[ "$session" == smp-files-2 ]]; then
-                checks=3
+                checks=5
             fi
             expect_status 0
             expect_lines 'KERNEL PANIC' 0

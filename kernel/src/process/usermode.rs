@@ -30,7 +30,6 @@ use crate::objects::address_space;
 use crate::process::UserReturn;
 #[cfg(feature = "qemu-test")]
 use crate::process::{self, ProgramImage, loader::LoadError};
-use crate::scheduler::ThreadSet;
 use crate::synchronization::{Lock, LockName};
 
 /// Where the embedded test-program image is mapped (read + execute).
@@ -58,9 +57,43 @@ pub(crate) const KERNEL_STACK_BYTES: usize = {
 /// stack, and all of them are mapped at boot (P6).
 pub(crate) const KERNEL_STACK_SLOTS: usize = 32;
 
+/// Bitmask over the fixed ring-0 kernel stack pool (`KERNEL_STACK_SLOTS`).
+#[derive(Clone, Copy)]
+struct StackMask(u32);
+
+const _: () = assert!(KERNEL_STACK_SLOTS <= u32::BITS as usize);
+
+impl StackMask {
+    const EMPTY: Self = Self(0);
+
+    const fn bit(slot: usize) -> u32 {
+        if slot < KERNEL_STACK_SLOTS {
+            1 << slot
+        } else {
+            0
+        }
+    }
+
+    const fn insert(&mut self, slot: usize) {
+        self.0 |= Self::bit(slot);
+    }
+    const fn remove(&mut self, slot: usize) {
+        self.0 &= !Self::bit(slot);
+    }
+
+    fn first_missing(self) -> Option<usize> {
+        (0..KERNEL_STACK_SLOTS).find(|&slot| self.0 & Self::bit(slot) == 0)
+    }
+
+    #[cfg(feature = "qemu-test")]
+    const fn len(self) -> u32 {
+        self.0.count_ones()
+    }
+}
+
 /// The kernel stack slots in use. The lock is taken alone or after `OBJECTS`,
 /// and nothing is taken after it.
-static KERNEL_STACKS_USED: Lock<ThreadSet> = Lock::new(LockName::KernelStacks, ThreadSet::EMPTY);
+static KERNEL_STACKS_USED: Lock<StackMask> = Lock::new(LockName::KernelStacks, StackMask::EMPTY);
 
 /// Prepares user execution: checks that the kernel's own table leaves the
 /// user window unused (U1), and maps the guarded kernel stack
@@ -134,7 +167,7 @@ pub(crate) fn kernel_stacks_in_use() -> u32 {
     feature = "test-services",
     feature = "thread-hooks"
 ))]
-pub(crate) struct TakenStacks(ThreadSet);
+pub(crate) struct TakenStacks(StackMask);
 
 #[cfg(any(
     feature = "test-spawn",
@@ -144,7 +177,7 @@ pub(crate) struct TakenStacks(ThreadSet);
 impl TakenStacks {
     /// Leaves at most `free` slots.
     pub(crate) fn all_but(free: usize) -> Self {
-        let mut taken = ThreadSet::EMPTY;
+        let mut taken = StackMask::EMPTY;
         while (kernel_stacks_in_use() as usize) < KERNEL_STACK_SLOTS - free {
             if let Ok(slot) = allocate_kernel_stack() {
                 taken.insert(slot);
@@ -165,7 +198,7 @@ impl TakenStacks {
 ))]
 impl Drop for TakenStacks {
     fn drop(&mut self) {
-        for slot in (0..KERNEL_STACK_SLOTS).filter(|&slot| self.0.contains(slot)) {
+        for slot in (0..KERNEL_STACK_SLOTS).filter(|&slot| self.0.0 & StackMask::bit(slot) != 0) {
             free_kernel_stack(slot);
         }
     }

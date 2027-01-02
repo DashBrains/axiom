@@ -46,7 +46,7 @@ use crate::memory::Pages;
 use crate::objects;
 use crate::process::usermode::{KERNEL_STACK_SLOTS, TakenStacks, UserContext};
 use crate::process::{self, UserReturn};
-use crate::scheduler::{self, Block, ThreadEnd, ThreadSet, ThreadState, clock};
+use crate::scheduler::{self, Block, ThreadEnd, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{
     Fillers, PATIENCE_TICKS, arm, exit_beside, has_stopped, registrations,
@@ -584,7 +584,7 @@ fn conditions(c: &mut Checks) {
     let runs = scheduler::switch_ins(bed);
     let mut parks = 0;
     for _ in 0..3 {
-        scheduler::wake(ThreadSet::only(bed));
+        scheduler::wake_slot(bed);
         turn();
         parks += u32::from(scheduler::state(bed) == asleep);
     }

@@ -237,7 +237,7 @@ pub(crate) fn info() -> Option<Info> {
 fn with_block<R>(f: impl FnOnce(&mut Block) -> Result<R, BlockError>) -> Result<R, BlockError> {
     // File-system requests already own the disk. Shell and diagnostic requests
     // go through the same queue when they address the disk directly.
-    let _turn = if owns_disk(scheduler::current_slot()) {
+    let _turn = if owns_disk(scheduler::current_place()) {
         None
     } else {
         Some(Turn::take(Target::Disk).map_err(|_| BlockError::Ended)?)

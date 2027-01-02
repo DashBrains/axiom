@@ -16,7 +16,7 @@ use super::{
 use crate::arch::paging::PageChange;
 use crate::objects::wait::CallError;
 use crate::process::UserReturn;
-use crate::scheduler::{self, Block, ThreadSet, ThreadState, clock};
+use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::deadlines::{FAR, deadline_in};
 use crate::tests::hooks::{arm, exit_beside, is_waiting, registrations, turns_until, waits_in};
 use crate::tests::mem_client::PAGE;
@@ -340,14 +340,14 @@ pub(super) fn absent(c: &mut Checks) {
         // The thread looks again, and only then notices.
         waiter.park(FIRST, flags);
         leave();
-        scheduler::wake(ThreadSet::only(slot));
+        scheduler::wake_slot(slot);
         let waits = turns_until(|| is_waiting(slot));
         let woken = wake_one(&pair, flags);
         arrive();
         c.check("a page that leaves during the wait comes back with the next look")
             .equals((waits, woken, waiter.parks()), (true, Ok(0), true));
         leave();
-        scheduler::wake(ThreadSet::only(slot));
+        scheduler::wake_slot(slot);
         let waits = turns_until(|| is_waiting(slot));
         set(&mut pair.second, SECOND, NEW);
         arrive();

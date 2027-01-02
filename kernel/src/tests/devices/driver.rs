@@ -39,7 +39,7 @@ use crate::devices::registry;
 use crate::memory;
 use crate::memory::mmio::{self, MmioRegion};
 use crate::objects::{self, with_objects};
-use crate::process::{self, usermode::KERNEL_STACK_SLOTS};
+use crate::process;
 use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{interrupt_waits, resources, settles, waits_in, warm_up};
@@ -479,9 +479,7 @@ fn held(process: ObjectId) -> (usize, [usize; 3]) {
 /// The slot of the only thread of a process.
 fn slot_of(process: ObjectId) -> usize {
     let live = with_objects(|arena, _| process::live_threads(arena, process));
-    (0..KERNEL_STACK_SLOTS)
-        .find(|&slot| live.contains(slot))
-        .expect("its thread")
+    live.as_slice().first().expect("its thread").index()
 }
 
 fn copies(c: &mut Checks, disk: &mut Disk) {

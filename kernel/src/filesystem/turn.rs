@@ -4,17 +4,16 @@
 
 use core::cell::{RefCell, UnsafeCell};
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use abi::AxiomError;
 use object_arena::ObjectId;
 
-use crate::objects::{self, Object, ObjectArena};
-use crate::scheduler::{self, Block, ThreadSet};
+use crate::objects::{self, File, Object, ObjectArena};
+use crate::scheduler::{self, Block, ThreadPlace, WaitList};
 use crate::synchronization;
 
-const NO_OWNER: usize = usize::MAX;
-static DISK_OWNER: AtomicUsize = AtomicUsize::new(NO_OWNER);
+static DISK_OWNER: AtomicU64 = AtomicU64::new(ThreadPlace::NONE.to_raw());
 // Only the owner updates this count, and it must be zero at handover.
 static DISK_BORROWS: AtomicUsize = AtomicUsize::new(0);
 
@@ -24,104 +23,84 @@ pub(crate) enum Target {
     Disk,
 }
 
-#[derive(Clone, Copy)]
-struct Waiter {
-    target: Target,
-    order: u64,
-}
-
-/// One position per scheduler slot, including the boot kernel thread.
+/// Queue of waiters for the shared namespace and disk turn (guarded by `OBJECTS`).
 pub(crate) struct Waiters {
-    waiting: [Option<Waiter>; scheduler::USER_THREADS + 1],
-    next: u64,
+    disk: WaitList,
 }
 
 impl Waiters {
     pub(crate) const fn new() -> Self {
         Self {
-            waiting: [None; scheduler::USER_THREADS + 1],
-            next: 0,
+            disk: WaitList::EMPTY,
         }
     }
 
-    fn register(&mut self, target: Target, slot: usize) {
-        let Some(entry) = self.waiting.get_mut(slot) else {
-            panic!("a turn waiter has no scheduler slot");
-        };
-        if entry.is_none() {
-            let order = self.next;
-            let Some(next) = order.checked_add(1) else {
-                panic!("file turn ticket overflow");
-            };
-            self.next = next;
-            *entry = Some(Waiter { target, order });
+    fn queue<'a>(&'a mut self, arena: &'a mut ObjectArena, target: Target) -> &'a mut WaitList {
+        match target {
+            Target::File(id) => &mut file_mut(arena, id).turn_waiters,
+            Target::Disk => &mut self.disk,
         }
     }
 
-    fn remove(&mut self, slot: usize) {
-        let Some(entry) = self.waiting.get_mut(slot) else {
-            panic!("a turn waiter has no scheduler slot");
-        };
-        *entry = None;
-        if self.waiting.iter().all(Option::is_none) {
-            self.next = 0;
-        }
+    fn register(
+        &mut self,
+        arena: &mut ObjectArena,
+        (target, place, cleanup): (Target, ThreadPlace, bool),
+    ) {
+        self.queue(arena, target)
+            .push_back_once(place, ObjectId::from_raw(u32::from(cleanup)));
+    }
+
+    fn remove(&mut self, arena: &mut ObjectArena, (target, place): (Target, ThreadPlace)) {
+        self.queue(arena, target).remove_single(place);
     }
 
     fn hand_over(&mut self, arena: &mut ObjectArena, target: Target) {
-        let next = self
-            .waiting
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, entry)| {
-                let entry = (*entry)?;
-                (entry.target == target).then_some((entry.order, slot))
-            })
-            .min()
-            .map(|(_, slot)| slot);
+        let mut next = ThreadPlace::NONE;
+        while let Some((place, tag)) = self.queue(arena, target).pop_front() {
+            let cleanup = tag.to_raw() != 0;
+            if !cleanup && scheduler::is_place_marked(place) {
+                scheduler::wake_place(place);
+                continue;
+            }
+            next = place;
+            break;
+        }
 
         set_owner(arena, target, next);
-        if let Some(slot) = next {
-            self.remove(slot);
-            if slot == scheduler::USER_THREADS {
-                scheduler::work_for_kernel_thread();
-            } else {
-                let mut threads = ThreadSet::EMPTY;
-                threads.insert(slot);
-                scheduler::wake(threads);
-            }
+        if next == ThreadPlace::KERNEL {
+            scheduler::work_for_kernel_thread();
+        } else if next.is_user() {
+            scheduler::wake_place(next);
         }
     }
 }
 
 // A retained reference outlives every turn for this file.
-fn file_owner(arena: &mut ObjectArena, id: ObjectId) -> &mut Option<usize> {
+fn file_mut(arena: &mut ObjectArena, id: ObjectId) -> &mut File {
     let Ok(Object::File(file)) = arena.get_mut(id) else {
         panic!("a file turn must name a retained file");
     };
-    &mut file.turn_owner
+    file
 }
 
-fn owner(arena: &mut ObjectArena, target: Target) -> Option<usize> {
+fn owner(arena: &mut ObjectArena, target: Target) -> ThreadPlace {
     match target {
-        Target::File(id) => *file_owner(arena, id),
-        Target::Disk => {
-            let slot = DISK_OWNER.load(Ordering::Relaxed);
-            (slot != NO_OWNER).then_some(slot)
-        }
+        Target::File(id) => file_mut(arena, id).turn_owner,
+        Target::Disk => ThreadPlace::from_raw(DISK_OWNER.load(Ordering::Relaxed)),
     }
 }
 
-fn set_owner(arena: &mut ObjectArena, target: Target, slot: Option<usize>) {
+fn set_owner(arena: &mut ObjectArena, target: Target, place: ThreadPlace) {
     match target {
-        Target::File(id) => *file_owner(arena, id) = slot,
-        Target::Disk => DISK_OWNER.store(slot.unwrap_or(NO_OWNER), Ordering::Release),
+        Target::File(id) => file_mut(arena, id).turn_owner = place,
+        Target::Disk => DISK_OWNER.store(place.to_raw(), Ordering::Release),
     }
 }
 
-/// Whether this slot owns the namespace and disk. This look takes no lock.
-pub(crate) fn owns_disk(slot: usize) -> bool {
-    DISK_OWNER.load(Ordering::Acquire) == slot
+/// Whether `place` owns the namespace and disk. This look takes no lock.
+pub(crate) fn owns_disk(place: ThreadPlace) -> bool {
+    place != ThreadPlace::NONE && DISK_OWNER.load(Ordering::Acquire) == place.to_raw()
 }
 
 #[derive(Clone, Copy)]
@@ -140,7 +119,7 @@ impl Wait {
 #[must_use]
 pub(crate) struct Turn {
     target: Target,
-    slot: usize,
+    place: ThreadPlace,
     local: PhantomData<*mut ()>,
 }
 
@@ -160,43 +139,44 @@ impl Turn {
 
     fn wait(target: Target, wait: Wait) -> Option<Self> {
         synchronization::assert_no_lock("waiting for a file turn");
-        let slot = scheduler::current_slot();
+        let place = scheduler::current_place();
+        let cleanup = matches!(wait, Wait::Cleanup);
         let mut queued = false;
 
         loop {
             let acquired = objects::with_turns(|arena, waiters| {
-                let owner = owner(arena, target);
+                let current = owner(arena, target);
                 assert!(
-                    queued || owner != Some(slot),
+                    queued || current != place,
                     "a thread already holds the requested turn"
                 );
                 if wait.cancelled() {
-                    if owner == Some(slot) {
+                    if current == place {
                         waiters.hand_over(arena, target);
                     } else if queued {
-                        waiters.remove(slot);
+                        waiters.remove(arena, (target, place));
                     }
                     return None;
                 }
-                if owner.is_none() {
-                    set_owner(arena, target, Some(slot));
+                if current == ThreadPlace::NONE {
+                    set_owner(arena, target, place);
                     return Some(true);
                 }
-                if owner == Some(slot) {
+                if current == place {
                     return Some(true);
                 }
 
-                if matches!(wait, Wait::Call) && !scheduler::is_kernel_thread() {
+                if !cleanup && place.is_user() {
                     scheduler::clear_wake();
                 }
-                waiters.register(target, slot);
+                waiters.register(arena, (target, place, cleanup));
                 Some(false)
             })?;
 
             if acquired {
                 let turn = Self {
                     target,
-                    slot,
+                    place,
                     local: PhantomData,
                 };
                 #[cfg(feature = "test-smp-files")]
@@ -216,15 +196,15 @@ impl Turn {
                 crate::tests::smp_files::at(crate::tests::smp_files::Point::DiskQueued);
             }
 
-            if scheduler::is_kernel_thread() {
+            if place == ThreadPlace::KERNEL {
                 assert_eq!(target, Target::Disk, "the kernel only waits for the disk");
                 #[cfg(feature = "test-udev-reset")]
                 crate::tests::devices::reset::kernel_disk_queued();
-                scheduler::kernel_wait_for_disk(slot);
+                scheduler::kernel_wait_for_disk(place);
             } else {
                 scheduler::park(match wait {
                     Wait::Call => Block::Turn,
-                    Wait::Cleanup => Block::CleanupTurn { slot },
+                    Wait::Cleanup => Block::CleanupTurn { place },
                 });
             }
         }
@@ -233,7 +213,11 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        assert_eq!(self.slot, scheduler::current_slot(), "turn left its thread");
+        assert_eq!(
+            self.place,
+            scheduler::current_place(),
+            "turn left its thread"
+        );
         if self.target == Target::Disk {
             assert_eq!(
                 DISK_BORROWS.load(Ordering::Relaxed),
@@ -242,11 +226,7 @@ impl Drop for Turn {
             );
         }
         objects::with_turns(|arena, waiters| {
-            assert_eq!(
-                owner(arena, self.target),
-                Some(self.slot),
-                "turn lost its owner"
-            );
+            assert_eq!(owner(arena, self.target), self.place, "turn lost its owner");
             waiters.hand_over(arena, self.target);
         });
         #[cfg(feature = "test-smp-files")]
@@ -268,10 +248,9 @@ impl Drop for DiskBorrow {
     }
 }
 
-// SAFETY: only the running slot that owns the disk accesses the cell. The
-// release and acquire of its owner order accesses across handovers. When more
-// CPUs start, their idle slot values must differ from every possible disk owner
-// and from `NO_OWNER`.
+// SAFETY: only the running thread place that owns the disk accesses the cell.
+// The release and acquire of its owner order accesses across handovers. Idle
+// CPUs use `ThreadPlace::IDLE`, distinct from every owner and from `NONE`.
 unsafe impl<T: Send> Sync for DiskState<T> {}
 
 impl<T> DiskState<T> {
@@ -281,7 +260,7 @@ impl<T> DiskState<T> {
 
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         assert!(
-            owns_disk(scheduler::current_slot()),
+            owns_disk(scheduler::current_place()),
             "disk state needs its turn"
         );
         let before = DISK_BORROWS.load(Ordering::Relaxed);
