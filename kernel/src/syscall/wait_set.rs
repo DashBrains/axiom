@@ -58,7 +58,8 @@ pub(super) fn add(caller: ObjectId, set: u64, pointer: u64) -> Result<u64, CallE
                 let armed = request.resolve(arena, (handles, Arming::Add))?;
                 let object = armed.0.object;
                 interrupt_entries::check_free(arena, object)?;
-                if wait_set::count(&mut Sets(arena), caller, object) >= OBJECT_ENTRIES {
+                let counts = wait_set::count(&mut Sets(arena), caller, object);
+                if counts.owner >= OBJECT_ENTRIES || counts.total >= wait_set::MAX_OBJECT_WATCHERS {
                     return Err(AxiomError::OutOfMemory);
                 }
                 sets::add(arena, set, armed)

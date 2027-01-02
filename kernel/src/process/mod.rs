@@ -19,7 +19,7 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::conditions::Conditions;
 use abi::memory::Permissions;
@@ -367,31 +367,6 @@ fn new_label() -> Result<u64, AxiomError> {
         .map_err(|_| AxiomError::OutOfMemory)
 }
 
-// Publication and settlement change the count under OBJECTS. The root can
-// return to the memory allocator before a process settles.
-const MAX_UNSETTLED: usize = 32;
-static UNSETTLED: AtomicUsize = AtomicUsize::new(0);
-
-pub(crate) fn settled() {
-    assert!(
-        UNSETTLED.fetch_sub(1, Ordering::Relaxed) != 0,
-        "settled an uncounted process"
-    );
-}
-
-/// The number of published processes that still have a place.
-#[cfg(feature = "test-delegate-negative")]
-pub(crate) fn unsettled_for_test() -> usize {
-    UNSETTLED.load(Ordering::Relaxed)
-}
-
-fn check_place() -> Result<(), AxiomError> {
-    if UNSETTLED.load(Ordering::Relaxed) >= MAX_UNSETTLED {
-        return Err(AxiomError::OutOfMemory);
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy)]
 enum ForeignPermission {
     Denied,
@@ -432,9 +407,7 @@ fn publish(
     building.address_space = Some(space);
     building.lock_handles().handles.publish(arena);
     let process = process.commit(arena);
-    let id = arena.fill_reserved(slot, Object::Process(process));
-    UNSETTLED.fetch_add(1, Ordering::Relaxed);
-    id
+    arena.fill_reserved(slot, Object::Process(process))
 }
 
 /// The private resources of a direct creation, owned here until publication.
@@ -500,7 +473,6 @@ impl EmptyProcess {
         arena: &ObjectArena,
         handles: &ProcessHandles,
     ) -> Result<(), AxiomError> {
-        check_place()?;
         if !arena.has_free_slots(2) {
             return Err(AxiomError::OutOfMemory);
         }
@@ -584,9 +556,14 @@ impl Partial {
     #[inline(never)]
     fn reserve_resources(&mut self) -> Result<(ObjectId, ThreadPlace, usize), LoadError> {
         self.handles = Some(ProcessHandles::initial().map_err(LoadError::Map)?);
-        let alloc = usermode::allocate_kernel_stack(usermode::AllocateMode::DrainOnOom)?;
-        let stack_reserved =
-            objects::with_objects(|arena, _| arena.reserve_kernel_stack_charge(alloc));
+        let (alloc, stack_reserved) = {
+            #[cfg(feature = "job-recount")]
+            let _guard = usermode::recount_guard();
+            let alloc = usermode::allocate_kernel_stack(usermode::AllocateMode::DrainOnOom)?;
+            let reserved =
+                objects::with_objects(|arena, _| arena.reserve_kernel_stack_charge(alloc));
+            (alloc, reserved)
+        };
         let stack_slot = alloc.slot;
         self.kernel_stack = Some((alloc, stack_reserved));
         let (place, slot_reserved) =
@@ -741,7 +718,6 @@ fn publish_created(
         #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
         let started_with = StartedWith::new(handles, granted)?;
 
-        check_place()?;
         if !registration.arena.has_free_slots(2) {
             return Err(AxiomError::OutOfMemory);
         }

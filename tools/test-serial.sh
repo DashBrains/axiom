@@ -2216,7 +2216,7 @@ check_case() {
                 thread-program) stop_checks=21 ;;
                 tls) stop_checks=17 ;;
                 futex) stop_checks=299 ;;
-                waitset) stop_checks=209 ;;
+                waitset) stop_checks=211 ;;
                 timers) stop_checks=92 ;;
             esac
             expect_status "$status_success"

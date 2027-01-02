@@ -35,7 +35,8 @@ pub use scan::{Found, News, SCAN_LOOKS, Scan};
 pub use set::{MAX_CAPACITY, Set, Source, Watch};
 pub use timer::Timer;
 pub use watchers::{
-    Watchers, add, add_timer, change, change_timer, count, forget, remove, signal, take_apart,
+    MAX_OBJECT_WATCHERS, WatcherCount, Watchers, add, add_timer, change, change_timer, count,
+    forget, remove, signal, take_apart,
 };
 
 use object_arena::ObjectId;

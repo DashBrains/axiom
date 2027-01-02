@@ -252,7 +252,7 @@ pub(crate) fn allocate_kernel_stack(mode: AllocateMode) -> Result<AllocatedStack
     let mapped = match memory::map_kernel_stack(base, KERNEL_STACK_PAGES) {
         Ok(_) => Ok(()),
         Err(memory::MemoryError::OutOfFrames)
-            if mode == AllocateMode::DrainOnOom && drain_spare_stacks() != 0 =>
+            if mode == AllocateMode::DrainOnOom && reclaim_stacks(ReclaimMode::Drain) != 0 =>
         {
             memory::map_kernel_stack(base, KERNEL_STACK_PAGES).map(|_| ())
         }
@@ -311,12 +311,72 @@ pub(crate) fn has_reclaimable_stacks() -> bool {
 
 /// Gives back one batch of the spare stacks above `SPARE_STACKS`.
 pub(crate) fn reclaim_stack_batch() -> usize {
+    #[cfg(feature = "job-recount")]
+    let _guard = recount_guard();
     reclaim_stacks(ReclaimMode::Batch)
 }
 
 /// Gives all spare stacks back to the frame allocator.
 pub(crate) fn drain_spare_stacks() -> usize {
+    #[cfg(feature = "job-recount")]
+    let _guard = recount_guard();
     reclaim_stacks(ReclaimMode::Drain)
+}
+
+#[cfg(feature = "job-recount")]
+const RECOUNT_CLOSED: usize = 1 << (usize::BITS - 1);
+#[cfg(feature = "job-recount")]
+static RECOUNT_ROUNDS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "job-recount")]
+pub(crate) struct RecountGuard;
+
+#[cfg(feature = "job-recount")]
+pub(crate) fn recount_guard() -> RecountGuard {
+    while RECOUNT_ROUNDS
+        .try_update(Ordering::AcqRel, Ordering::Relaxed, |state| {
+            (state & RECOUNT_CLOSED == 0).then(|| state + 1)
+        })
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    RecountGuard
+}
+
+#[cfg(feature = "job-recount")]
+impl Drop for RecountGuard {
+    fn drop(&mut self) {
+        RECOUNT_ROUNDS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "job-recount")]
+pub(crate) struct RecountQuiet;
+
+#[cfg(feature = "job-recount")]
+impl RecountQuiet {
+    pub(crate) fn close() -> Self {
+        while RECOUNT_ROUNDS
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |state| {
+                (state & RECOUNT_CLOSED == 0).then_some(state | RECOUNT_CLOSED)
+            })
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        while RECOUNT_ROUNDS.load(Ordering::Acquire) != RECOUNT_CLOSED {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+
+#[cfg(feature = "job-recount")]
+impl Drop for RecountQuiet {
+    fn drop(&mut self) {
+        RECOUNT_ROUNDS.store(0, Ordering::Release);
+    }
 }
 
 fn reclaim_stacks(mode: ReclaimMode) -> usize {

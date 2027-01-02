@@ -342,10 +342,12 @@ programs together can use up this allowance for all programs.
   paused, stores the number, and then arms it with a change. A timer is added with the deadline all
   ones instead.
 - **Duplicates are allowed**, up to 4 entries of one process for one object, in all its sets
-  together. Every change of the object walks through its entries. These are at most 128, because a
-  process with an entry has an address space, and at most 32 of these exist. An ended process is one of
-  the 32 too, because its sets are taken apart before its address space goes. No program can take the
-  place of another. The work on jobs removes the limit of address spaces and has to decide this again.
+  together, and at most 128 entries for one object across all processes (including paused and
+  closed sets). A refused add past either cap returns `OutOfMemory`, like a full set. Every
+  change of the object walks through its entries, so the explicit 128-entry cap preserves the
+  walk bound even after the 32-process limit is removed. One program that controls 32 processes
+  with handles to a shared object can fill all 128 slots; a 33rd watcher then sees `OutOfMemory`
+  from `wait_set_add` until jobs add per-job quotas.
 - **An interrupt has one entry.** While it exists, `interrupt_wait` with deadline 0 acknowledges as
   usual. Any other deadline returns `Busy` with no effect. The reverse holds too: while a thread waits
   in `interrupt_wait`, an add is `Busy`. A paused entry counts as one.

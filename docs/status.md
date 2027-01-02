@@ -1,5 +1,36 @@
 # Axiom status
 
+## M45 step 10b, piece 2. Remove the 32-process cap and cap object watchers at 128
+
+Complete. Removed the fixed `MAX_UNSETTLED = 32` process cap (`process/mod.rs`,
+`objects/reaper.rs`) and enforced an explicit `wait_set::MAX_OBJECT_WATCHERS = 128`
+per-object watcher cap in the counting pass of `wait_set_add` (returning
+`OutOfMemory` like a full set, counting paused and closed entries). Also closed
+the `job-recount`-only window between kernel stack pool updates and `stack_cache`
+bucket transfers via `usermode::RecountQuiet` / `recount_guard` (no product-path
+overhead). Processes are now bounded by 128 address-space roots (`MAX_ADDRESS_SPACES`),
+2,048 arena objects (`OBJECT_LIMIT`), kernel heap, and 32 kernel stacks for started
+threads until piece 4. No new dependency is added.
+
+- Changed: `kernel/wait-set/src/{lib,watchers,tests}.rs`, `kernel/src/syscall/wait_set.rs`,
+  `kernel/src/process/{mod,usermode}.rs`, `kernel/src/objects/{jobs,reaper}.rs`,
+  `kernel/src/tests/{delegate_negative,waitset/{mod,limits}}.rs`, `tools/test-serial.sh`,
+  `docs/adr/0061-atomic-waits-wait-sets-timers-and-clocks.md`, `docs/{invariants,status}.md`.
+- Known limitation (shared-object watcher exhaustion): one program controlling 32
+  processes with handles to a shared watchable object can add 4 entries per process
+  and fill all 128 watcher slots. In the base system this can hit a shared channel
+  endpoint (a duplicated reader or writer end; peer ends have separate watcher lists),
+  a shared fault port, a shared device or network device, or a shared process/thread
+  handle. A device interrupt cannot be exhausted this way because `interrupt_entries`
+  already limits each interrupt to 1 entry (`Busy`). Another holder calling
+  `wait_set_add` on the full object sees `OutOfMemory`, while `object_wait` and direct
+  channel/fault calls still work. Fixed later by per-job quotas.
+- Verification: `cargo test -p wait-set`, `tools/check-layout.sh`, and `cargo fmt --all --check`
+  passed locally; `tools/ci.sh checks` and the 10 debug and release QEMU cases
+  (`smp jobs-root limits waitset delegate-spawn delegate-negative delegate-end stop
+  tickets-stop linux-applets`, port 50472) queued for coordinator run.
+- Next: M45 step 10b, piece 3 not started.
+
 ## M45 step 10b, piece 1. Dynamic kernel stacks, cache, and batched reclaim
 
 Complete. User-thread kernel stacks are mapped on demand (four pages plus guard)

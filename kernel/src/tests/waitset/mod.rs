@@ -138,7 +138,7 @@ fn entries(owner: ObjectId, objects: &[ObjectId]) -> usize {
         let mut sets = Sets(arena);
         objects
             .iter()
-            .map(|&object| wait_set::count(&mut sets, owner, object))
+            .map(|&object| wait_set::count(&mut sets, owner, object).owner)
             .sum()
     })
 }
