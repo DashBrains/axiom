@@ -25,10 +25,8 @@ threads until piece 4. No new dependency is added.
   already limits each interrupt to 1 entry (`Busy`). Another holder calling
   `wait_set_add` on the full object sees `OutOfMemory`, while `object_wait` and direct
   channel/fault calls still work. Fixed later by per-job quotas.
-- Verification: `cargo test -p wait-set`, `tools/check-layout.sh`, and `cargo fmt --all --check`
-  passed locally; `tools/ci.sh checks` and the 10 debug and release QEMU cases
-  (`smp jobs-root limits waitset delegate-spawn delegate-negative delegate-end stop
-  tickets-stop linux-applets`, port 50472) queued for coordinator run.
+- Verification: `cargo test -p wait-set` and all-features Clippy passed on a Mac. The
+  full suite in debug and release and `tools/ci.sh checks` run on the pull request.
 - Next: M45 step 10b, piece 3 not started.
 
 ## M45 step 10b, piece 1. Dynamic kernel stacks, cache, and batched reclaim

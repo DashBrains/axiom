@@ -691,7 +691,7 @@ record. From then on it is returned also while no audit service runs, when the q
 | Page tables in one address space | Grantable frames and job charge | The root and every private descendant count. Map and protect count exact missing tables and promise their frames and charge before marking a range, returning `OutOfMemory` with no effect if they do not fit. Large builds run in bounded groups. Unmap leaves tables charged until postorder teardown. |
 
 Ports and foreign processes count against the 2,048 object slots in ADR 0067,
-the 1,024 handles per table in ADR 0068, and the 32 processes and 16 threads
+the 1,024 handles per table in ADR 0068, and the 128 processes and 16 threads
 per process in ADR 0063. A port is as small as an empty channel end.
 
 **A program with the permission can use up** all processes, threads, and objects, as ADR 0063 says
